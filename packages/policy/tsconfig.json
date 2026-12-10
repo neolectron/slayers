@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/http-api/HttpApi#HttpApi",
+          "effect/http-api/HttpApi#make",
+          "effect/http-api/HttpApi#reflect",
+          "effect/http-api/HttpApiBuilder#group",
+          "effect/http-api/HttpApiBuilder#layer",
+          "effect/http-api/HttpApiEndpoint#get",
+          "effect/http-api/HttpApiGroup#Constraint",
+          "effect/http-api/HttpApiGroup#make",
+          "effect/http-api/HttpApiMiddleware#Service",
+          "effect/http/HttpRouter#toWebHandler",
+          "effect/http/HttpServer#layerServices",
+          "@effect/vitest#it"
+        ]
+      }
+    ]
+  },
+  "include": ["src/**/*.ts", "examples/**/*.ts"]
+}

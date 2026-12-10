@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/http/HttpRouter#add",
+          "effect/http/HttpRouter#schemaPathParams",
+          "effect/http/HttpRouter#serve",
+          "effect/http/HttpServerRequest#HttpServerRequest",
+          "effect/http/HttpServerResponse#empty",
+          "effect/http/HttpServerResponse#jsonUnsafe",
+          "@effect/platform-node/NodeHttpServer#layer",
+          "@effect/platform-node/NodeRuntime#runMain"
+        ]
+      }
+    ]
+  },
+  "include": ["src/**/*.ts"]
+}

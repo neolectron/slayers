@@ -1,0 +1,51 @@
+{
+  "name": "@slayers/policy",
+  "version": "0.1.0",
+  "description": "Authorization for Effect applications: actors, named policies, decision tracing and per-request enforcement.",
+  "author": "neolectron",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neolectron/slayers.git",
+    "directory": "packages/policy"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/Policy.ts",
+    "./http": "./src/HttpPolicy.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/Policy.d.ts",
+        "default": "./dist/Policy.js"
+      },
+      "./http": {
+        "types": "./dist/HttpPolicy.d.ts",
+        "default": "./dist/HttpPolicy.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@effect/vitest": "catalog:",
+    "effect": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.5"
+  }
+}

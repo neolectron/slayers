@@ -1,0 +1,26 @@
+{
+  "name": "@slayers/demo",
+  "version": "0.0.0",
+  "private": true,
+  "description": "One HTTP server using every slayers package; run it with `pnpm demo`.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "dependencies": {
+    "@effect/platform-node": "catalog:",
+    "@electric-sql/pglite": "catalog:",
+    "@slayers/effect-debug": "workspace:*",
+    "@slayers/effect-kysely": "workspace:*",
+    "@slayers/policy": "workspace:*",
+    "effect": "catalog:",
+    "kysely": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@types/node": "^24.0.0",
+    "typescript": "catalog:"
+  }
+}

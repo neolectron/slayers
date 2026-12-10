@@ -1,0 +1,28 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/sql/SqlError#AuthenticationError",
+          "effect/sql/SqlError#AuthorizationError",
+          "effect/sql/SqlError#ConnectionError",
+          "effect/sql/SqlError#ConstraintError",
+          "effect/sql/SqlError#DeadlockError",
+          "effect/sql/SqlError#LockTimeoutError",
+          "effect/sql/SqlError#SerializationError",
+          "effect/sql/SqlError#SqlError",
+          "effect/sql/SqlError#SqlSyntaxError",
+          "effect/sql/SqlError#StatementTimeoutError",
+          "effect/sql/SqlError#UniqueViolation",
+          "effect/sql/SqlError#UnknownError",
+          "@effect/vitest#it"
+        ]
+      }
+    ]
+  },
+  "include": ["src/**/*.ts", "examples/**/*.ts"]
+}

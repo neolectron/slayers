@@ -1,0 +1,28 @@
+packages:
+  - packages/*
+  - examples/*
+
+catalog:
+  typescript: 7.0.2
+  '@effect/tsgo': 0.70.0
+  '@effect/language-service': 0.87.4
+  effect: 4.0.5
+  '@effect/platform-node': 4.0.5
+  '@effect/platform-node-shared': 4.0.5
+  '@effect/vitest': 4.0.5
+  '@electric-sql/pglite': ^0.5.16
+  kysely: 0.29.4
+  vitest: 5.0.5
+  oxlint: 1.94.0
+  oxfmt: ^0.61.0
+
+allowBuilds:
+  esbuild: true
+
+patchedDependencies:
+  # Upstream bug up to 0.29.9: a cancelled query that finishes before the control connection
+  # opens reads `.queryId` of undefined. Drop once a kysely release uses `?.` there.
+  kysely@0.29.4: patches/kysely@0.29.4.patch
+
+overrides:
+  '@effect/platform-node-shared': 4.0.5

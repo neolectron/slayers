@@ -1,0 +1,13 @@
+diff --git a/dist/dialect/postgres/postgres-driver.js b/dist/dialect/postgres/postgres-driver.js
+index 7778ccd4cab8c514ef05a9070cb52a7dd91d3a1d..ed27c0e5e87bc6f58f5c7b7793a7d4bbf1074427 100644
+--- a/dist/dialect/postgres/postgres-driver.js
++++ b/dist/dialect/postgres/postgres-driver.js
+@@ -186,7 +186,7 @@ class PostgresConnection {
+             await controlClient.connect();
+             // by the time we get the connection, another query might have been executed.
+             // we need to ensure we're not canceling the wrong query.
+-            if (queryIdToCancel.queryId !== this.#queryId.queryId) {
++            if (queryIdToCancel.queryId !== this.#queryId?.queryId) {
+                 return;
+             }
+             await controlClient.query(query, []);

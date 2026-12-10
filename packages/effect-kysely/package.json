@@ -1,0 +1,49 @@
+{
+  "name": "@slayers/effect-kysely",
+  "version": "0.1.0",
+  "description": "Run Kysely queries as Effects: typed SqlError reasons, interruption, transactions, savepoints, after-commit hooks and streams.",
+  "author": "neolectron",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neolectron/slayers.git",
+    "directory": "packages/effect-kysely"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/EffectKysely.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/EffectKysely.d.ts",
+        "default": "./dist/EffectKysely.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@electric-sql/pglite": "catalog:",
+    "effect": "catalog:",
+    "kysely": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.5",
+    "kysely": "^0.29.0"
+  }
+}

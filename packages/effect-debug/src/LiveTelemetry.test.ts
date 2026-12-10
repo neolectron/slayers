@@ -1,0 +1,101 @@
+import { ConfigProvider, Effect, Layer } from 'effect';
+import { HttpServerResponse } from 'effect/http';
+import { HttpRouter } from 'effect/http';
+import { afterAll, describe, expect, it } from 'vitest';
+import { LiveTelemetry, LiveTelemetryHttpLayer, LiveTelemetryLayer } from './LiveTelemetry.ts';
+
+const DevelopmentConfig = ConfigProvider.layer(
+  ConfigProvider.fromUnknown({ NODE_ENV: 'development', FORCE_COLOR: '0' }),
+);
+const TestLiveTelemetryLayer = LiveTelemetryLayer.pipe(Layer.provide(DevelopmentConfig));
+const TestLiveTelemetryHttpLayer = LiveTelemetryHttpLayer.pipe(
+  Layer.provide(DevelopmentConfig),
+  Layer.provideMerge(TestLiveTelemetryLayer),
+);
+const server = HttpRouter.toWebHandler(TestLiveTelemetryHttpLayer, { disableLogger: true });
+
+afterAll(() => server.dispose());
+
+describe('LiveTelemetryHttpLayer', () => {
+  it('serves the self-contained runtime visualizer', async () => {
+    const response = await server.handler(new Request('http://localhost/_debug/telemetry'));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toContain('text/html');
+    expect(await response.text()).toContain('Effect live telemetry');
+  });
+
+  it('exposes a read-only machine-readable runtime snapshot', async () => {
+    const response = await server.handler(new Request('http://localhost/_debug/telemetry.json'));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toMatchObject({
+      activeTraces: [],
+      completedTraces: [],
+    });
+  });
+
+  it('retains completed traces only inside the live layer and respects Effect config', async () => {
+    const telemetryLayer = LiveTelemetryLayer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            NODE_ENV: 'development',
+            EFFECT_DEBUG_TRACE_LIMIT: 1,
+            EFFECT_DEBUG_TRACE_ENTRY_LIMIT: 1,
+          }),
+        ),
+      ),
+    );
+    const snapshot = await Effect.runPromise(
+      Effect.gen(function* () {
+        const telemetry = yield* LiveTelemetry;
+        yield* Effect.void.pipe(Effect.withSpan('first'));
+        yield* Effect.void.pipe(Effect.withSpan('second'));
+        return telemetry.snapshot();
+      }).pipe(Effect.provide(telemetryLayer)),
+    );
+
+    expect(snapshot.activeTraces).toEqual([]);
+    expect(snapshot.completedTraces).toMatchObject([
+      { name: 'second', spans: [{ name: 'second' }] },
+    ]);
+  });
+
+  it('records an application request with its nested spans and logs, but not dashboard polls', async () => {
+    const app = HttpRouter.toWebHandler(
+      Layer.mergeAll(
+        TestLiveTelemetryHttpLayer,
+        HttpRouter.add(
+          'GET',
+          '/orders/:id',
+          Effect.logInfo('loading order').pipe(
+            Effect.andThen(Effect.void.pipe(Effect.withSpan('Orders.load'))),
+            Effect.as(HttpServerResponse.text('ok')),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(TestLiveTelemetryLayer)),
+      { disableLogger: true },
+    );
+    try {
+      expect((await app.handler(new Request('http://localhost/orders/42'))).status).toBe(200);
+      const snapshot = await (
+        await app.handler(new Request('http://localhost/_debug/telemetry.json'))
+      ).json();
+
+      expect(snapshot.activeTraces).toEqual([]);
+      expect(snapshot.completedTraces).toHaveLength(1);
+      const [trace] = snapshot.completedTraces;
+      expect(trace).toMatchObject({ status: 'success' });
+      expect(trace.name).toContain('/orders/42');
+      const root = trace.spans.find((span: { spanId: string }) => span.spanId === trace.rootSpanId);
+      expect(root.logs).toMatchObject([{ level: 'INFO', message: 'loading order' }]);
+      expect(trace.spans).toContainEqual(
+        expect.objectContaining({ name: 'Orders.load', parentSpanId: root.spanId }),
+      );
+    } finally {
+      await app.dispose();
+    }
+  });
+});

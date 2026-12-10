@@ -1,0 +1,31 @@
+{
+  "name": "slayers",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A sack of layers for Effect programmers",
+  "author": "neolectron",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "test": "pnpm -r run test",
+    "typecheck": "pnpm -r run typecheck",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives packages",
+    "format": "oxfmt --check",
+    "format:fix": "oxfmt",
+    "check": "pnpm format && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "demo": "pnpm -F @slayers/demo start"
+  },
+  "devDependencies": {
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:",
+    "typescript": "catalog:"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "^26.5.1",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@11.18.0"
+}

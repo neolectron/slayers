@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/http-api/HttpApiEndpoint#get",
+          "effect/http-api/HttpApiEndpoint#post",
+          "effect/http-api/HttpApiGroup#Constraint",
+          "effect/http-api/HttpApiGroup#make",
+          "effect/http-api/HttpApi#HttpApi",
+          "effect/http-api/HttpApi#make",
+          "effect/http-api/HttpApi#reflect",
+          "effect/http/FindMyWay#make",
+          "effect/http/FindMyWay#PathInput",
+          "effect/http/HttpMiddleware#logger",
+          "effect/http/HttpRouter#add",
+          "effect/http/HttpRouter#HttpRouter",
+          "effect/http/HttpRouter#toWebHandler",
+          "effect/http/HttpServerError#causeResponseStripped",
+          "effect/http/HttpServerError#exitResponse",
+          "effect/http/HttpServerRequest#fromWeb",
+          "effect/http/HttpServerRequest#HttpServerRequest",
+          "effect/http/HttpServerResponse#empty",
+          "effect/http/HttpServerResponse#html",
+          "effect/http/HttpServerResponse#HttpServerResponse",
+          "effect/http/HttpServerResponse#jsonUnsafe",
+          "effect/http/HttpServerResponse#setHeaders",
+          "effect/http/HttpServerResponse#text"
+        ]
+      }
+    ]
+  },
+  "include": ["src/**/*.ts", "examples/**/*.ts"]
+}

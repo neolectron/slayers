@@ -1,0 +1,62 @@
+{
+  "name": "@slayers/effect-debug",
+  "version": "0.1.0",
+  "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger and a live telemetry dashboard.",
+  "author": "neolectron",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neolectron/slayers.git",
+    "directory": "packages/effect-debug"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./PrettyLogger": "./src/PrettyLogger.ts",
+    "./HttpLogger": "./src/HttpLogger.ts",
+    "./LiveTelemetry": "./src/LiveTelemetry.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./PrettyLogger": {
+        "types": "./dist/PrettyLogger.d.ts",
+        "default": "./dist/PrettyLogger.js"
+      },
+      "./HttpLogger": {
+        "types": "./dist/HttpLogger.d.ts",
+        "default": "./dist/HttpLogger.js"
+      },
+      "./LiveTelemetry": {
+        "types": "./dist/LiveTelemetry.d.ts",
+        "default": "./dist/LiveTelemetry.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@effect/vitest": "catalog:",
+    "effect": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.5"
+  }
+}
