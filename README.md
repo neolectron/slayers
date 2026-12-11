@@ -38,17 +38,24 @@ graph from the span names it sees.
 
 ## effect-debug
 
-```ts
-import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+Two parts that don't depend on each other. For the whole program, `DebugLayer`: one span tree per
+request in the terminal, and the data of the dashboard.
 
-const Server = HttpRouter.serve(Layer.mergeAll(Routes, LiveTelemetry.LiveTelemetryHttpLayer), {
+```ts
+import { DebugLayer, HttpLogger, LiveTelemetry } from '@slayers/effect-debug';
+
+Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
+```
+
+For the HTTP server, the dashboard's routes and a quieter request logger:
+
+```ts
+const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer); // /_debug/telemetry
+
+const HttpLive = HttpRouter.serve(Routes, {
   disableLogger: true, // Effect's default logs one line per request
-  middleware: HttpLogger.httpErrorLogger, // instead: each 5xx logged once with its cause, plus metrics
-}).pipe(
-  Layer.provide(LiveTelemetry.LiveTelemetryLayer), // the dashboard's data
-  Layer.provide(PrettyLogger.PrettyLoggerLayer), // one span tree per request in the terminal
-  Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
-);
+  middleware: HttpLogger.httpErrorLogger, // instead: each 5xx once with its cause, plus metrics
+}).pipe(Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })));
 ```
 
 Each layer does what its name says whenever you provide it: none of them reads `NODE_ENV`. To get

@@ -16,7 +16,7 @@ import { createServer } from 'node:http';
 
 import { PGlite } from '@electric-sql/pglite';
 import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
-import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
 import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
@@ -126,14 +126,16 @@ const Routes = Layer.mergeAll(
   LiveTelemetry.LiveTelemetryHttpLayer,
 );
 
-const Server = HttpRouter.serve(Routes, {
-  disableLogger: true,
-  middleware: HttpLogger.httpErrorLogger,
-}).pipe(
-  Layer.provide(Database.layer),
-  Layer.provide(LiveTelemetry.LiveTelemetryLayer),
-  Layer.provide([PrettyLogger.PrettyLoggerLayer, PrettyLogger.LogLevelLayer]),
-  Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
-);
+// --- Server: HTTP only ------------------------------------------------------------------------
 
-NodeRuntime.runMain(Layer.launch(Server));
+const HttpLive = HttpRouter.serve(Routes, {
+  disableLogger: true, // Effect's default logs one line per request
+  middleware: HttpLogger.httpErrorLogger, // instead: each 5xx once with its cause, plus metrics
+}).pipe(Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })));
+
+// --- Run: the whole program gets the database and the debug layers -----------------------------
+
+Layer.launch(HttpLive).pipe(
+  Effect.provide([Database.layer, DebugLayer, PrettyLogger.LogLevelLayer]),
+  NodeRuntime.runMain,
+);

@@ -6,8 +6,15 @@ which ones run where yourself ([see below](#choosing-by-environment)). Their tun
 `Config`.
 
 ```ts
-import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+
+// The whole program: span trees in the terminal and the dashboard's data.
+Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
 ```
+
+`DebugLayer` is `PrettyLoggerLayer` and `LiveTelemetryLayer` together. Both replace the tracer,
+so side by side in `Layer.mergeAll` only one of them would see the spans: `DebugLayer` stacks
+them. Provide either one alone when you only want that one.
 
 ## `PrettyLogger`: one tree per trace
 
@@ -65,14 +72,14 @@ by count, age, entries per trace and value length, and counts every span name it
 runtime service graph). `LiveTelemetryHttpLayer` serves the dashboard at `/_debug/telemetry`.
 
 ```ts
+// The HTTP server gets the routes,
 const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer);
-
-HttpRouter.serve(Routes).pipe(
-  Layer.provide(LiveTelemetry.LiveTelemetryLayer),
-  Layer.provide(PrettyLogger.PrettyLoggerLayer), // both stack, in either order
-  Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })), // also gives FileSystem and Path
-);
+// and the whole program the data they read.
+Layer.launch(HttpRouter.serve(Routes)).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
 ```
+
+The routes read files from your installed `effect` with `FileSystem` and `Path`, which a platform
+server layer such as `NodeHttpServer.layer` already provides.
 
 That's all: the page is an [`effect/ui`](https://effect.website) app served as plain ES modules.
 There is no build step, no bundle, no CDN and no other dependency: the browser loads the
