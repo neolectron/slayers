@@ -61,17 +61,52 @@ type AfterCommitEffect = Effect.Effect<void>;
  *   `trx.insertInto(…)` and `db.insertInto(…)` run on the same transaction connection.
  * - `db.transaction(effect)` or `effect.pipe(db.transaction)`: no callback, nothing to name.
  */
-export type InTransaction<DB> = <
+/**
+ * Proof, in the requirements channel, that an effect runs inside a transaction. Only
+ * `db.transaction`, `db.transactionWith` and `transactional` provide it, and they remove it from
+ * the requirements of what they wrap.
+ *
+ * Require it with `requireTransaction` on a function that is only correct inside a transaction:
+ * one that locks rows (`forUpdate()`, `pg_advisory_xact_lock`), checks then writes, or sets
+ * `SET LOCAL`. Outside a transaction those run without error and protect nothing, because
+ * PostgreSQL releases the lock when the statement ends.
+ */
+export class Transaction extends Context.Service<
+  Transaction,
+  { readonly options: TransactionOptions }
+>()('@slayers/effect-kysely/Transaction') {}
+
+/**
+ * Makes `self` require a `Transaction`: calling it outside `db.transaction` is a type error, and
+ * every function that calls it inherits the requirement up to the one that opens the transaction.
+ *
+ * ```ts
+ * const lockSlot = (id: SlotId) =>
+ *   Database.use((db) =>
+ *     db.selectFrom('slots').selectAll().where('id', '=', id).forUpdate().$call(db.executeTakeFirstOrDie),
+ *   ).pipe(EffectKysely.requireTransaction);
+ * ```
+ */
+export const requireTransaction = <A, E, R>(
+  self: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R | Transaction> => Effect.flatMap(Transaction, () => self);
+
+export type InTransaction<DB, Requires = never> = <
   X extends
     | Effect.Effect<unknown, unknown, unknown>
     | ((trx: EffectKysely<DB>) => Effect.Effect<unknown, unknown, unknown>),
 >(
   effectOrUse: X,
-) => Transacted<X extends (trx: never) => infer F ? F : X>;
+) => Transacted<X extends (trx: never) => infer F ? F : X, Requires>;
 
-/** The effect a transaction returns: the wrapped one, which may also fail with `SqlError`. */
-export type Transacted<F> =
-  F extends Effect.Effect<infer A, infer E, infer R> ? Effect.Effect<A, E | SqlError, R> : never;
+/**
+ * The effect a transaction returns: the wrapped one, which may also fail with `SqlError`, and no
+ * longer requires a `Transaction` (a savepoint still does: it needs one around it).
+ */
+export type Transacted<F, Requires = never> =
+  F extends Effect.Effect<infer A, infer E, infer R>
+    ? Effect.Effect<A, E | SqlError, Exclude<R, Transaction> | Requires>
+    : never;
 
 export interface EffectKysely<DB>
   extends
@@ -97,7 +132,7 @@ export interface EffectKysely<DB>
   /** `transaction` with an isolation level, an access mode or retries of retryable failures. */
   transactionWith: (options: TransactionOptions) => InTransaction<DB>;
   /** Runs `effect` in a savepoint of the current transaction: a failure only undoes its own writes. */
-  savepoint: (label: string) => InTransaction<DB>;
+  savepoint: (label: string) => InTransaction<DB, Transaction>;
   /**
    * Runs `effect` once the current transaction commits, and never if the scope that registered it
    * rolls back. Outside a transaction there is nothing to wait for: it runs at once.
@@ -174,9 +209,9 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
   // Filled by `Object.assign` below: the callback form hands this very object to its callback.
   let self: EffectKysely<DB> | undefined;
   const inTransaction =
-    (
+    <Requires = never>(
       run: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | SqlError, R>,
-    ): InTransaction<DB> =>
+    ): InTransaction<DB, Requires> =>
     (effectOrUse) =>
       // The signature carries the types; inside, both forms are an effect of unknowns.
       run(
@@ -186,7 +221,12 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
       ) as never;
   const transactionWith = (options: TransactionOptions) =>
     inTransaction((effect) =>
-      runTransaction(() => kysely.startTransaction(), routing.current, options, effect),
+      runTransaction(
+        () => kysely.startTransaction(),
+        routing.current,
+        options,
+        Effect.provideService(effect, Transaction, { options }),
+      ),
     );
 
   self = Object.assign(kysely, {
@@ -200,7 +240,7 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
     transaction: transactionWith({}),
     transactionWith,
     savepoint: (label: string) =>
-      inTransaction((effect) =>
+      inTransaction<Transaction>((effect) =>
         Effect.flatMap(routing.current, (frame) =>
           frame === undefined
             ? Effect.die(new Error(`savepoint ${label} needs a transaction`))
@@ -250,7 +290,9 @@ export const fromKysely = <DB>(kysely: Kysely<DB>): EffectKysely<DB> =>
  */
 export const transactional =
   <I, DB>(database: Context.Service<I, EffectKysely<DB>>, options: TransactionOptions = {}) =>
-  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError, R | I> =>
+  <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | SqlError, Exclude<R, Transaction> | I> =>
     Effect.flatMap(database, (db) => db.transactionWith(options)(effect));
 
 /**

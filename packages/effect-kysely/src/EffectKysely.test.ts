@@ -95,6 +95,14 @@ const TransactionDependency = Context.Service<{ readonly value: string }>(
   '@slayers/effect-kysely/test/TransactionDependency',
 );
 
+/** Whether `T`, an effect, still requires a `Transaction`: checked by the compiler. */
+type RequiresTransaction<T> =
+  T extends Effect.Effect<infer _A, infer _E, infer R>
+    ? [Extract<R, EffectKysely.Transaction>] extends [never]
+      ? false
+      : true
+    : never;
+
 /** A repository function: it takes no transaction, it only knows the database service. */
 const insertSetting = (key: string, value: string) =>
   DatabaseService.use((db) => db.insertInto('settings').values({ key, value }).$call(db.execute));
@@ -356,11 +364,78 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       }),
     );
 
-    it.effect('dies on a savepoint outside a transaction', () =>
+    it.effect(
+      'refuses a savepoint outside a transaction: at compile time, and dies at runtime',
+      () =>
+        Effect.gen(function* () {
+          const db = yield* DatabaseService;
+          const outside = Effect.void.pipe(db.savepoint('nowhere'));
+          const outsideNeeds: RequiresTransaction<typeof outside> = true;
+          expect(outsideNeeds).toBe(true);
+          // Forced past the compiler with a fake Transaction, it still finds no transaction.
+          const exit = yield* outside.pipe(
+            Effect.provideService(EffectKysely.Transaction, { options: {} }),
+            Effect.exit,
+          );
+          expect(exit._tag).toBe('Failure');
+        }),
+    );
+
+    it.effect('requireTransaction: only callable inside a transaction, which provides it', () =>
       Effect.gen(function* () {
         const db = yield* DatabaseService;
-        const exit = yield* Effect.void.pipe(db.savepoint('nowhere'), Effect.exit);
-        expect(exit._tag).toBe('Failure');
+        yield* insertSetting('slot', 'free');
+
+        // The kind of query that needs it: the row lock ends with the statement outside one.
+        const lockSlot = DatabaseService.use((db) =>
+          db
+            .selectFrom('settings')
+            .selectAll()
+            .where('key', '=', 'slot')
+            .forUpdate()
+            .$call(db.executeTakeFirstOrDie),
+        ).pipe(EffectKysely.requireTransaction);
+        const book = Effect.gen(function* () {
+          const slot = yield* lockSlot;
+          if (slot.value !== 'free') return yield* Effect.fail('taken');
+          yield* DatabaseService.use((db) =>
+            db
+              .updateTable('settings')
+              .set({ value: 'booked' })
+              .where('key', '=', 'slot')
+              .$call(db.execute),
+          );
+        });
+
+        const placeSlot = Effect.fn('Slots.book')(function* () {
+          yield* book;
+        }, EffectKysely.transactional(DatabaseService));
+        const booked = book.pipe(db.transaction);
+        const placed = placeSlot();
+
+        // The requirement reaches every caller until a transaction provides it.
+        const lockNeeds: RequiresTransaction<typeof lockSlot> = true;
+        const bookNeeds: RequiresTransaction<typeof book> = true;
+        const bookedNeeds: RequiresTransaction<typeof booked> = false;
+        const placedNeeds: RequiresTransaction<typeof placed> = false;
+        expect([lockNeeds, bookNeeds, bookedNeeds, placedNeeds]).toEqual([
+          true,
+          true,
+          false,
+          false,
+        ]);
+
+        yield* booked;
+        const taken = yield* placed.pipe(Effect.flip);
+        expect(taken).toBe('taken');
+        const lock = statements.find((statement) => statement.sql.endsWith('for update'));
+        const begin = statements.find((statement) => statement.sql.startsWith('begin'));
+        expect(lock?.connection).toBe(begin?.connection);
+        const options = yield* EffectKysely.Transaction.pipe(
+          Effect.map((transaction) => transaction.options),
+          db.transactionWith({ isolationLevel: 'serializable' }),
+        );
+        expect(options).toEqual({ isolationLevel: 'serializable' });
       }),
     );
 

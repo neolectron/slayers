@@ -82,10 +82,47 @@ const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
 | `db.transactionWith(options)`          | Either form with `isolationLevel`, `accessMode`, or `retry` (retryable `SqlError`s only).        |
 | `db.savepoint(label)`                  | Either form: a failure inside only undoes its own writes. A `transaction` inside one is one too. |
 | `db.afterCommit(effect)`               | Runs once the outer transaction commits, never if its scope rolled back; at once outside one.    |
+| `requireTransaction(effect)`           | Adds `Transaction` to `effect`'s requirements: see below.                                        |
 | `db.inTransaction`                     | `Effect<boolean>`.                                                                               |
 
 There is no separate `begin()` and `commit()`: the wrapped effect is the transaction, so it can't
 be left open by an early return, a thrown error or an interruption.
+
+### Functions that only work inside a transaction
+
+Some queries protect nothing on their own: `forUpdate()`, `pg_advisory_xact_lock`, a read
+followed by a write that depends on it, `SET LOCAL`. Outside a transaction each statement commits
+alone, so PostgreSQL releases the lock as soon as it returns. They run without error, and the race
+they guard against comes back.
+
+Mark them with `requireTransaction`. They then need a `Transaction` in their requirements, every
+caller inherits that, and only `db.transaction` (or `transactionWith`, `transactional`) provides it:
+
+```ts
+const lockSlot = (id: SlotId) =>
+  Database.use((db) =>
+    db
+      .selectFrom('slots')
+      .selectAll()
+      .where('id', '=', id)
+      .forUpdate()
+      .$call(db.executeTakeFirstOrDie),
+  ).pipe(EffectKysely.requireTransaction); // Effect<Slot, SqlError, Database | Transaction>
+
+const bookSlot = (id: SlotId) =>
+  Effect.gen(function* () {
+    const slot = yield* lockSlot(id);
+    if (slot.taken) return yield* new SlotTaken({ id });
+    yield* markTaken(id);
+  }); // also requires Transaction
+
+yield * bookSlot(id); // type error: Transaction is missing
+yield * bookSlot(id).pipe(db.transaction); // ok
+```
+
+`db.savepoint` requires one too, since it only makes sense inside a transaction. Leave
+`requireTransaction` off queries that are atomic by themselves (a single `INSERT`, an
+`UPDATE … SET n = n - 1 WHERE n > 0`): it would only add noise.
 
 How it works: the current transaction is fiber state. Each query gets an abort signal from its
 fiber; the adapter registers that signal with the current transaction, and the database's
