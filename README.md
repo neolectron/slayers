@@ -38,8 +38,8 @@ graph from the span names it sees.
 
 ## effect-debug
 
-Two parts that don't depend on each other. For the whole program, `DebugLayer`: one span tree per
-request in the terminal, and the data of the dashboard.
+Two parts, provided in two places. For the whole program, `DebugLayer`: one span tree per
+request in the terminal, and the data the dashboard shows.
 
 ```ts
 import { DebugLayer, HttpLogger, LiveTelemetry } from '@slayers/effect-debug';
@@ -47,7 +47,7 @@ import { DebugLayer, HttpLogger, LiveTelemetry } from '@slayers/effect-debug';
 Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
 ```
 
-For the HTTP server, the dashboard's routes and a quieter request logger:
+For the HTTP server, the dashboard's routes (they read that data) and a quieter request logger:
 
 ```ts
 const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer); // /_debug/telemetry
