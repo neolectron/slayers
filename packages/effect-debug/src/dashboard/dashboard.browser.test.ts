@@ -469,6 +469,9 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     await chrome.waitFor(`document.querySelector('[data-node-id="runtime:Policy"]')`);
     expect(await chrome.evaluate(`localStorage.getItem('slayers-effect-debug:hidden')`)).toBe(null);
 
+    // On a slow CPU, with a replay re-rendering, pointer events reach the handle before the view
+    // re-renders after the grab: the drag must survive that.
+    await chrome.send('Emulation.setCPUThrottlingRate', { rate: 8 });
     // A lane dragged by its handle with the mouse lands where it is dropped, and stays there.
     // Restoring the node above re-lays the graph out with an animation: measure once it settles,
     // or a slow machine drops the lane where its target used to be.
@@ -501,6 +504,7 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
       `localStorage.getItem('slayers-effect-debug:lane-order')`,
     );
     expect(JSON.parse(stored).indexOf('http')).toBeGreaterThan(0);
+    await chrome.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 
     // Reduced motion: a replay jumps to its end, and nothing shakes.
     await chrome.send('Emulation.setEmulatedMedia', {

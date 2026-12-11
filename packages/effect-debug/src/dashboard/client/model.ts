@@ -146,7 +146,7 @@ export const Msg = UiSchema.TaggedEnum({
   GrabbedLane: { group: Schema.String, x: Schema.NullOr(Schema.Finite) },
   MovedLane: { x: Schema.Finite },
   SteppedLane: { by: Schema.Finite },
-  DroppedLane: {},
+  DroppedLane: { pointer: Schema.Boolean },
   CancelledLaneDrag: {},
   // page
   ToggledShortcuts: { open: Schema.Boolean },

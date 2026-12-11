@@ -511,10 +511,11 @@ export const Dashboard = Html.component({
           ? model
           : $.evolve({ laneDrag: { ...model.laneDrag, offset: model.laneDrag.offset + msg.by } });
       case 'CancelledLaneDrag':
-        return $.evolve({ laneDrag: null });
+        return model.laneDrag === null ? model : $.evolve({ laneDrag: null });
       case 'DroppedLane': {
         const drag = model.laneDrag;
-        if (drag === null) return model;
+        // A pointer release only ends a pointer drag, not one started from the keyboard.
+        if (drag === null || (msg.pointer && drag.startX === null)) return model;
         const derived = derive(model);
         const { over } = laneDragLayout(
           { group: drag.group, offset: drag.offset, keyboard: drag.startX === null },

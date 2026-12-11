@@ -688,18 +688,18 @@ const lane = (
               capturePointer: true,
             },
           )
-          .on('pointermove', ({ x }) =>
-            dragging && drag?.startX !== null ? Msg.MovedLane({ x }) : undefined,
-          )
-          .on('pointerup', () =>
-            dragging && drag?.startX !== null ? Msg.DroppedLane() : undefined,
-          )
-          .on('pointercancel', () => (dragging ? Msg.CancelledLaneDrag() : undefined))
+          // Always sent: a busy page can deliver these before it re-renders after the grab, so
+          // `dragging` here may be stale. `update` reads the current drag and ignores the rest.
+          .on('pointermove', ({ x }) => Msg.MovedLane({ x }))
+          .on('pointerup', () => Msg.DroppedLane({ pointer: true }))
+          .on('pointercancel', () => Msg.CancelledLaneDrag())
           .on(
             'keydown',
             ({ key }) => {
               if (key === ' ' || key === 'Enter') {
-                return dragging ? Msg.DroppedLane() : Msg.GrabbedLane({ group, x: null });
+                return dragging
+                  ? Msg.DroppedLane({ pointer: false })
+                  : Msg.GrabbedLane({ group, x: null });
               }
               if (!dragging) return undefined;
               if (key === 'ArrowLeft') return Msg.SteppedLane({ by: -1 });
