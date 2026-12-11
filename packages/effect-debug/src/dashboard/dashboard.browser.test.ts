@@ -108,7 +108,7 @@ const launchChrome = async () => {
   };
   const pageState = () =>
     evaluate<string>(
-      `JSON.stringify({ traces: [...document.querySelectorAll('[data-trace-id] .mono')].map((e) => e.textContent), mode: document.querySelector('[data-replay-mode]')?.dataset.replayMode, title: document.querySelector('[data-trace-title]')?.textContent, spans: [...document.querySelectorAll('[data-span-id]')].map((e) => e.textContent?.slice(0, 40)) })`,
+      `JSON.stringify({ traces: [...document.querySelectorAll('[data-trace-id] .mono')].map((e) => e.textContent), mode: document.querySelector('[data-replay-mode]')?.dataset.replayMode, title: document.querySelector('[data-trace-title]')?.textContent, spans: [...document.querySelectorAll('[data-span-id]')].map((e) => e.textContent?.slice(0, 40)), lanes: [...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup + (l.classList.contains('dragging') ? '*' : '') + ':' + l.style.transform), stored: localStorage.getItem('slayers-effect-debug:lane-order') })`,
     ).catch((error: unknown) => String(error));
   const waitFor = async (expression: string, timeout = 5000) => {
     const deadline = Date.now() + timeout;
