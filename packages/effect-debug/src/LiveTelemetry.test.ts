@@ -94,7 +94,7 @@ describe('LiveTelemetryHttpLayer', () => {
         const telemetry = yield* LiveTelemetry;
         yield* Effect.void.pipe(Effect.withSpan('first'));
         yield* Effect.void.pipe(Effect.withSpan('second'));
-        return telemetry.snapshot();
+        return yield* telemetry.snapshot;
       }).pipe(Effect.provide(telemetryLayer)),
     );
 

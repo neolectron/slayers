@@ -4,7 +4,8 @@
  * - `@slayers/effect-kysely` runs the queries (an in-memory PGlite Postgres),
  * - `@slayers/policy` decides who may read which order,
  * - `@slayers/effect-debug` prints each request as a span tree, logs 5xx once, and serves the
- *   live telemetry dashboard at http://localhost:3000/_debug/telemetry.
+ *   live telemetry dashboard at http://localhost:3000/_debug/telemetry. Its data is saved in a
+ *   PGlite database (`KyselyTelemetryStore`), so it is still there after a restart.
  *
  *   pnpm demo
  *   curl -H 'x-user: alice' localhost:3000/orders/1   # 200, alice owns it
@@ -16,12 +17,13 @@ import { createServer } from 'node:http';
 
 import { PGlite } from '@electric-sql/pglite';
 import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
-import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+import { HttpLogger, LiveTelemetry, makeDebugLayer, PrettyLogger } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
 import { Context, Data, Effect, Layer, Schema } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { Kysely, PGliteDialect } from 'kysely';
+import * as KyselyTelemetryStore from './KyselyTelemetryStore.ts';
 
 // --- Database: Kysely queries as Effects -------------------------------------------------------
 
@@ -142,6 +144,12 @@ const HttpLive = HttpRouter.serve(Routes, {
 }).pipe(Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })));
 
 // --- Run: the whole program gets the database and the debug layers -----------------------------
+
+const DebugLayer = makeDebugLayer(
+  KyselyTelemetryStore.layer({
+    dataDir: new URL('../node_modules/.cache/telemetry', import.meta.url).pathname,
+  }),
+);
 
 Layer.launch(HttpLive).pipe(
   Effect.provide([Database.layer, DebugLayer, PrettyLogger.LogLevelLayer]),

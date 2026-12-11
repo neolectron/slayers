@@ -270,20 +270,20 @@ The package exports these types (`ArchitectureGraph`, `ArchitectureService`, …
 Mount it elsewhere with `makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })`. Under the
 path:
 
-| URL                       | What                                                                        |
-| ------------------------- | --------------------------------------------------------------------------- |
-| `/`                       | The page.                                                                   |
-| `/api/snapshot.json`      | Running and completed traces, operations and calls: `telemetry.snapshot()`. |
-| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.                 |
-| `/app/*`                  | The dashboard's modules and styles.                                         |
-| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.                    |
+| URL                       | What                                                                |
+| ------------------------- | ------------------------------------------------------------------- |
+| `/`                       | The page.                                                           |
+| `/api/snapshot.json`      | Running and completed traces, operations and calls, from the store. |
+| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.         |
+| `/app/*`                  | The dashboard's modules and styles.                                 |
+| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.            |
 
-Read the same data from code with the `LiveTelemetry` service: `telemetry.snapshot()`.
+Read the same data from code: `yield* (yield* LiveTelemetry.LiveTelemetry).snapshot`.
 
 | Config                             | Default      | Effect                                                     |
 | ---------------------------------- | ------------ | ---------------------------------------------------------- |
 | `EFFECT_DEBUG_SERVICE_GRAPH`       |              | A JSON graph from `slayers-effect-graph` to draw.          |
-| `EFFECT_DEBUG_TRACE_LIMIT`         | `200`        | Completed traces kept.                                     |
+| `EFFECT_DEBUG_TRACE_LIMIT`         | `200`        | Completed traces kept (memory store).                      |
 | `EFFECT_DEBUG_COMPLETED_TRACE_TTL` | `30 minutes` | How long a completed trace is kept.                        |
 | `EFFECT_DEBUG_ACTIVE_TRACE_LIMIT`  | `1000`       | Running traces tracked.                                    |
 | `EFFECT_DEBUG_ACTIVE_TRACE_TTL`    | `5 minutes`  | A running trace silent this long is lost.                  |
@@ -291,6 +291,47 @@ Read the same data from code with the `LiveTelemetry` service: `telemetry.snapsh
 | `EFFECT_DEBUG_ATTRIBUTE_LIMIT`     | `64`         | Attributes kept per span.                                  |
 | `EFFECT_DEBUG_VALUE_LENGTH_LIMIT`  | `4000`       | Characters kept per value.                                 |
 | `EFFECT_DEBUG_OPERATION_LIMIT`     | `1000`       | Span names counted for the runtime graph (4× that, calls). |
+
+The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`, and
+`EFFECT_DEBUG_OPERATION_LIMIT`, are the memory store's; another store decides what it keeps.
+
+### Where the data lives
+
+`LiveTelemetryLayer` turns every span, log and span event into a `TelemetryEntry` (plain JSON:
+`SpanStarted`, `LogWritten`, `SpanEnded`…) and hands it to a `TelemetryStore`. The dashboard asks
+the store for a snapshot each time it polls. The default store keeps everything in the memory of
+your process, bounded by the limits above: lost on restart, one per server instance.
+
+To keep it elsewhere, give your own store:
+
+```diff
+-Effect.provide(DebugLayer)
++Effect.provide(makeDebugLayer(MyTelemetryStore))
+```
+
+A store has two members: `record(entry)`, called inside your requests, which must return at once,
+and `snapshot`, an effect the dashboard waits for. `TelemetryStore.batched` gives you both from a
+write and a read, with the queueing done for you:
+
+```ts
+import { TelemetryStore } from '@slayers/effect-debug';
+
+const MyTelemetryStore = TelemetryStore.batched({
+  write: (entries) => saveEntries(entries), // every second, and once more on shutdown
+  snapshot: loadRecentEntries.pipe(Effect.map((entries) => TelemetryStore.snapshotOf(entries))),
+});
+```
+
+`saveEntries` and `loadRecentEntries` are yours. `snapshotOf` rebuilds the traces and the runtime
+graph from the entries you read back. `record` only queues: the writes run on a background fiber,
+untraced. A full queue (`capacity`, 10 000 by default) drops new entries and a failed write loses
+its batch, both with a warning; your requests never wait or fail for the telemetry. The
+dashboard's own requests are removed before they are written. When `snapshot` fails, the data URL
+answers 503 and the page keeps its last data with a "Reconnecting" badge.
+
+The demo saves its telemetry to PostgreSQL with Kysely, in about 80 lines:
+[`KyselyTelemetryStore.ts`](../../examples/demo/src/KyselyTelemetryStore.ts). Restart `pnpm demo`
+and the dashboard still shows the earlier requests.
 
 The page needs a recent browser (it uses an import map, `popover`, CSS anchor positioning and
 `zoom`); its tests run it in Chrome.

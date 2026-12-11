@@ -1,0 +1,174 @@
+import { NodeServices } from '@effect/platform-node';
+import { Effect, Layer, Logger } from 'effect';
+import { HttpRouter, HttpServerResponse } from 'effect/http';
+import { describe, expect, it } from 'vitest';
+import {
+  LiveTelemetry,
+  LiveTelemetryHttpLayer,
+  LiveTelemetryLayer,
+  makeLiveTelemetryLayer,
+} from './LiveTelemetry.ts';
+import * as TelemetryStore from './TelemetryStore.ts';
+
+const program = Effect.gen(function* () {
+  yield* Effect.logInfo('loading');
+  yield* Effect.void.pipe(Effect.withSpan('Orders.load'));
+}).pipe(Effect.withSpan('Orders.get'));
+
+/** A store that keeps every entry in an array: what any custom store receives. */
+const arrayStore = () => {
+  const entries: Array<TelemetryStore.TelemetryEntry> = [];
+  const layer = Layer.succeed(TelemetryStore.TelemetryStore)({
+    record: (entry) => entries.push(entry),
+    snapshot: Effect.sync(() => TelemetryStore.snapshotOf(entries)),
+  });
+  return { entries, layer };
+};
+
+describe('a custom TelemetryStore', () => {
+  it('receives every span, log and end as plain entries, and answers the dashboard', async () => {
+    const { entries, layer } = arrayStore();
+    const snapshot = await Effect.gen(function* () {
+      yield* program;
+      return yield* (yield* LiveTelemetry).snapshot;
+    }).pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
+
+    expect(entries.map((entry) => entry._tag)).toEqual([
+      'SpanStarted',
+      'SpanEvent', // Effect's tracer logger also adds each log as a span event
+      'LogWritten',
+      'SpanStarted',
+      'SpanEnded',
+      'SpanEnded',
+    ]);
+    // Plain JSON: a store can save them as they are.
+    expect(JSON.parse(JSON.stringify(entries))).toEqual(entries);
+    expect(snapshot.completedTraces.map((trace) => trace.name)).toEqual(['Orders.get']);
+    expect(snapshot.calls).toEqual([{ from: 'Orders.get', to: 'Orders.load', calls: 1 }]);
+  });
+
+  it('snapshotOf the saved entries gives what the memory store shows', async () => {
+    const { entries, layer } = arrayStore();
+    await program.pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
+    const fromMemory = await Effect.gen(function* () {
+      const telemetry = yield* LiveTelemetry;
+      yield* program;
+      return yield* telemetry.snapshot;
+    }).pipe(Effect.provide(LiveTelemetryLayer), Effect.runPromise);
+
+    const shape = (snapshot: TelemetryStore.TelemetryEntry[] | typeof fromMemory) =>
+      'completedTraces' in snapshot
+        ? {
+            traces: snapshot.completedTraces.map((trace) => ({
+              name: trace.name,
+              status: trace.status,
+              spans: trace.spans.map((span) => [span.name, span.logs.map((log) => log.message)]),
+            })),
+            operations: snapshot.operations.map((operation) => [operation.name, operation.calls]),
+            calls: snapshot.calls,
+          }
+        : undefined;
+    expect(shape(TelemetryStore.snapshotOf(entries))).toEqual(shape(fromMemory));
+  });
+
+  it('a store that cannot answer makes the dashboard data answer 503, and the app keeps going', async () => {
+    const failing = Layer.succeed(TelemetryStore.TelemetryStore)({
+      record: () => undefined,
+      snapshot: Effect.fail(new TelemetryStore.TelemetryStoreError({ cause: 'database down' })),
+    });
+    const app = HttpRouter.toWebHandler(
+      Layer.mergeAll(
+        LiveTelemetryHttpLayer.pipe(Layer.provide(NodeServices.layer)),
+        HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
+      ).pipe(Layer.provideMerge(makeLiveTelemetryLayer(failing))),
+      { disableLogger: true },
+    );
+    try {
+      const hello = await app.handler(new Request('http://localhost/hello'));
+      expect(await hello.text()).toBe('hi');
+      const data = await app.handler(
+        new Request('http://localhost/_debug/telemetry/api/snapshot.json'),
+      );
+      expect(data.status).toBe(503);
+    } finally {
+      await app.dispose();
+    }
+  });
+});
+
+describe('TelemetryStore.batched', () => {
+  const makeBatched = (options: { readonly capacity?: number; readonly failWrites?: boolean }) => {
+    const written: Array<ReadonlyArray<TelemetryStore.TelemetryEntry>> = [];
+    const warnings: Array<string> = [];
+    const layer = TelemetryStore.batched({
+      write: (entries) =>
+        options.failWrites === true
+          ? Effect.fail('database down')
+          : Effect.gen(function* () {
+              // A real client traces its queries: they must not land in the telemetry.
+              yield* Effect.void.pipe(Effect.withSpan('db.insert'));
+              written.push(entries);
+            }),
+      snapshot: Effect.sync(() => TelemetryStore.snapshotOf(written.flat())),
+      interval: '50 millis',
+      ...(options.capacity === undefined ? {} : { capacity: options.capacity }),
+    }).pipe(
+      Layer.provide(
+        Logger.layer([Logger.make(({ message }) => void warnings.push(String(message)))]),
+      ),
+    );
+    return { written, warnings, layer };
+  };
+
+  it('queues entries without writing, writes them in the background, and once more on close', async () => {
+    const { written, layer } = makeBatched({});
+    const seen = await Effect.gen(function* () {
+      yield* program;
+      const before = written.length;
+      yield* Effect.sleep('120 millis');
+      const after = written.flat().length;
+      yield* program;
+      return { before, after };
+    }).pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
+
+    expect(seen.before).toBe(0);
+    expect(seen.after).toBe(6);
+    // The second run was still queued when the program ended: the close wrote it.
+    expect(written.flat()).toHaveLength(12);
+    expect(written.flat().some((entry) => 'name' in entry && entry.name === 'db.insert')).toBe(
+      false,
+    );
+  });
+
+  it('drops what the dashboard discards before writing it', async () => {
+    const { written, layer } = makeBatched({});
+    await Effect.gen(function* () {
+      yield* Effect.annotateCurrentSpan('effect_debug.dashboard', true).pipe(
+        Effect.andThen(Effect.void.pipe(Effect.withSpan('child'))),
+        Effect.withSpan('GET /_debug/telemetry'),
+      );
+      yield* program;
+    }).pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
+
+    const names = written
+      .flat()
+      .flatMap((entry) => (entry._tag === 'SpanStarted' ? [entry.name] : []));
+    expect(names).toEqual(['Orders.get', 'Orders.load']);
+  });
+
+  it('drops past its capacity and logs how many; a failed write is logged, not thrown', async () => {
+    const full = makeBatched({ capacity: 2 });
+    await program.pipe(Effect.provide(makeLiveTelemetryLayer(full.layer)), Effect.runPromise);
+    expect(full.written.flat()).toHaveLength(2);
+    expect(full.warnings).toContain('Telemetry store queue full: dropped 4 entries');
+
+    const failing = makeBatched({ failWrites: true });
+    const result = await program.pipe(
+      Effect.as('done'),
+      Effect.provide(makeLiveTelemetryLayer(failing.layer)),
+      Effect.runPromise,
+    );
+    expect(result).toBe('done');
+    expect(failing.warnings).toContain('Telemetry store write failed: lost 6 entries');
+  });
+});

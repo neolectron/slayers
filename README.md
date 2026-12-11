@@ -58,6 +58,9 @@ The span trees in your terminal and the live dashboard, added to a plain Effect 
  );
 ```
 
+The dashboard's data is kept in memory by default. To keep it in your own database, replace
+`DebugLayer` with `makeDebugLayer(MyTelemetryStore)`
+([how](packages/effect-debug/README.md#where-the-data-lives)).
 The dashboard can live elsewhere: `LiveTelemetry.makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })`.
 For quieter HTTP logs, replace Effect's one line per request with one log per 5xx, plus request
 metrics:

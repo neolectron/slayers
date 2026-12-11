@@ -1,14 +1,9 @@
-import { Config, Context, Duration, Effect, Exit, Layer, Logger, Option, Tracer } from 'effect';
+import { Config, Context, Effect, Exit, Layer, Logger, Option, Tracer } from 'effect';
 import { addDashboardRoutes } from './dashboard/server.ts';
 import { dashboardAttribute } from './internal/dashboard.ts';
-import {
-  LiveTelemetry,
-  type LiveTelemetryEvent,
-  type LiveTelemetryLog,
-  type LiveTelemetrySnapshot,
-  type LiveTelemetryTrace,
-} from './internal/liveTelemetryService.ts';
 import { delegateKey, optionsForDelegate } from './internal/delegatingSpan.ts';
+import { LiveTelemetry } from './internal/liveTelemetryService.ts';
+import { memory, TelemetryStore, type TelemetryEntry } from './TelemetryStore.ts';
 
 export { LiveTelemetry };
 
@@ -22,40 +17,10 @@ export type {
   LiveTelemetryTrace,
 } from './internal/liveTelemetryService.ts';
 
-interface MutableLiveTelemetrySpan {
-  phase: 'start' | 'end';
-  readonly name: string;
-  readonly traceId: string;
-  readonly spanId: string;
-  readonly parentSpanId?: string;
-  readonly kind: string;
-  attributes: Record<string, string | number | boolean>;
-  readonly startedAt: number;
-  endedAt?: number;
-  durationMs?: number;
-  status?: 'success' | 'failure';
-  readonly logs: Array<LiveTelemetryLog>;
-  readonly events: Array<LiveTelemetryEvent>;
-}
-
-interface MutableLiveTelemetryTrace {
-  readonly traceId: string;
-  readonly spans: Map<string, MutableLiveTelemetrySpan>;
-  rootSpanId: string;
-  startedAt: number;
-  updatedAt: number;
-  retainedEntries: number;
-}
-
-export interface LiveTelemetryRetention {
-  readonly historyLimit: number;
-  readonly completedTraceTtlMs: number;
-  readonly activeTraceLimit: number;
-  readonly activeTraceTtlMs: number;
-  readonly traceEntryLimit: number;
+/** What the tracer keeps of each value, before the store sees it. */
+interface CaptureLimits {
   readonly attributeLimit: number;
   readonly valueLengthLimit: number;
-  readonly operationLimit: number;
 }
 
 const formatTelemetryValue = (value: unknown, limit: number): string => {
@@ -74,264 +39,66 @@ const formatTelemetryValue = (value: unknown, limit: number): string => {
 
 const retainAttributes = (
   attributes: Iterable<readonly [string, unknown]>,
-  retention: LiveTelemetryRetention,
+  limits: CaptureLimits,
 ) => {
   const retained: Record<string, string | number | boolean> = {};
   let count = 0;
   for (const [name, value] of attributes) {
-    if (count >= retention.attributeLimit) break;
+    if (count >= limits.attributeLimit) break;
     retained[name] =
       typeof value === 'number' || typeof value === 'boolean'
         ? value
-        : formatTelemetryValue(value, retention.valueLengthLimit);
+        : formatTelemetryValue(value, limits.valueLengthLimit);
     count += 1;
   }
   return retained;
 };
 
-const serializeLiveTrace = (trace: MutableLiveTelemetryTrace, now: number): LiveTelemetryTrace => {
-  const spans = [...trace.spans.values()].toSorted(
-    (left, right) => left.startedAt - right.startedAt,
-  );
-  const root = trace.spans.get(trace.rootSpanId) ?? spans[0];
-  const endedAt = root?.endedAt ?? now;
-  const urlPath = root?.attributes['url.path'];
-  return {
-    traceId: trace.traceId,
-    rootSpanId: root?.spanId ?? '',
-    name:
-      root &&
-      (root.kind === 'server' || root.kind === 'client') &&
-      typeof urlPath === 'string' &&
-      !root.name.includes(urlPath)
-        ? `${root.name} ${urlPath}`
-        : (root?.name ?? 'Unknown trace'),
-    status:
-      root?.status ?? (spans.some((span) => span.status === 'failure') ? 'failure' : 'running'),
-    startedAt: root?.startedAt ?? trace.startedAt,
-    endedAt,
-    durationMs: root?.durationMs ?? Math.max(0, endedAt - trace.startedAt),
-    spans,
-  };
-};
+/**
+ * Turns spans, logs and events into entries for the store. A trace the dashboard marks as its own
+ * is discarded at once: its later entries are never recorded.
+ */
+class Recorder {
+  readonly store: TelemetryStore['Service'];
+  readonly limits: CaptureLimits;
+  readonly discarded = new Set<string>();
 
-/** Polling the dashboard must not fill the dashboard. */
-const isDashboardTrace = (trace: LiveTelemetryTrace) => {
-  const root = trace.spans.find((span) => span.spanId === trace.rootSpanId);
-  return root?.attributes[dashboardAttribute] === true;
-};
+  constructor(store: TelemetryStore['Service'], limits: CaptureLimits) {
+    this.store = store;
+    this.limits = limits;
+  }
 
-/** `GET` alone says nothing: a server span is named after the route it matched, when it did. */
-const operationName = (span: MutableLiveTelemetrySpan) => {
-  const route = span.attributes['http.route'];
-  return span.kind === 'server' && typeof route === 'string' && !span.name.includes(route)
-    ? `${span.name} ${route}`
-    : span.name;
-};
+  record(entry: TelemetryEntry) {
+    if (!this.discarded.has(entry.traceId)) this.store.record(entry);
+  }
 
-const makeLiveTelemetryStore = (retention: LiveTelemetryRetention) => {
-  const activeTraces = new Map<string, MutableLiveTelemetryTrace>();
-  const completedTraces: Array<{
-    readonly retainedAt: number;
-    readonly trace: LiveTelemetryTrace;
-  }> = [];
-  const operations = new Map<
-    string,
-    {
-      name: string;
-      kind: string;
-      calls: number;
-      failures: number;
-      totalDurationMs: number;
-      lastSeenAt: number;
+  discard(traceId: string) {
+    if (this.discarded.has(traceId)) return;
+    this.store.record({ _tag: 'TraceDiscarded', at: Date.now(), traceId });
+    this.discarded.add(traceId);
+    // Keep the most recent ones: a set, in insertion order.
+    if (this.discarded.size > 10_000) {
+      const [oldest] = this.discarded;
+      if (oldest !== undefined) this.discarded.delete(oldest);
     }
-  >();
-  const calls = new Map<string, { from: string; to: string; calls: number }>();
-
-  const recordOperation = (
-    trace: MutableLiveTelemetryTrace,
-    span: MutableLiveTelemetrySpan,
-    now: number,
-  ) => {
-    if (trace.spans.get(trace.rootSpanId)?.attributes[dashboardAttribute] === true) return;
-    const name = operationName(span);
-    let operation = operations.get(name);
-    if (operation === undefined) {
-      if (operations.size >= retention.operationLimit) return;
-      operation = {
-        name,
-        kind: span.kind,
-        calls: 0,
-        failures: 0,
-        totalDurationMs: 0,
-        lastSeenAt: now,
-      };
-      operations.set(name, operation);
-    }
-    operation.calls += 1;
-    if (span.status === 'failure') operation.failures += 1;
-    operation.totalDurationMs += span.durationMs ?? 0;
-    operation.lastSeenAt = now;
-
-    const parent = span.parentSpanId === undefined ? undefined : trace.spans.get(span.parentSpanId);
-    if (parent === undefined) return;
-    const from = operationName(parent);
-    const key = JSON.stringify([from, name]);
-    const call = calls.get(key);
-    if (call !== undefined) call.calls += 1;
-    else if (calls.size < retention.operationLimit * 4) {
-      calls.set(key, { from, to: name, calls: 1 });
-    }
-  };
-
-  const prune = (now: number) => {
-    for (const [traceId, trace] of activeTraces) {
-      if (now - trace.updatedAt > retention.activeTraceTtlMs) activeTraces.delete(traceId);
-    }
-    while (activeTraces.size > retention.activeTraceLimit) {
-      const oldest = [...activeTraces.values()].toSorted(
-        (left, right) => left.updatedAt - right.updatedAt,
-      )[0];
-      if (!oldest) break;
-      activeTraces.delete(oldest.traceId);
-    }
-    while (
-      completedTraces.length > 0 &&
-      now - (completedTraces.at(-1)?.retainedAt ?? now) > retention.completedTraceTtlMs
-    ) {
-      completedTraces.pop();
-    }
-    completedTraces.splice(retention.historyLimit);
-  };
-
-  return {
-    startSpan(input: Omit<MutableLiveTelemetrySpan, 'logs' | 'events'>) {
-      const now = Date.now();
-      prune(now);
-      let trace = activeTraces.get(input.traceId);
-      if (!trace) {
-        if (retention.activeTraceLimit === 0) return;
-        trace = {
-          traceId: input.traceId,
-          spans: new Map(),
-          rootSpanId: input.spanId,
-          startedAt: input.startedAt,
-          updatedAt: now,
-          retainedEntries: 0,
-        };
-        activeTraces.set(input.traceId, trace);
-      }
-      if (trace.retainedEntries >= retention.traceEntryLimit) return;
-      if (input.parentSpanId === undefined || !trace.spans.has(input.parentSpanId)) {
-        trace.rootSpanId = input.spanId;
-      }
-      trace.spans.set(input.spanId, { ...input, logs: [], events: [] });
-      trace.startedAt = Math.min(trace.startedAt, input.startedAt);
-      trace.updatedAt = now;
-      trace.retainedEntries += 1;
-    },
-    attribute(traceId: string, spanId: string, name: string, value: unknown) {
-      const trace = activeTraces.get(traceId);
-      const span = trace?.spans.get(spanId);
-      if (
-        !trace ||
-        !span ||
-        (!(name in span.attributes) &&
-          Object.keys(span.attributes).length >= retention.attributeLimit)
-      )
-        return;
-      span.attributes[name] =
-        typeof value === 'number' || typeof value === 'boolean'
-          ? value
-          : formatTelemetryValue(value, retention.valueLengthLimit);
-      trace.updatedAt = Date.now();
-    },
-    event(
-      traceId: string,
-      spanId: string,
-      name: string,
-      attributes: Readonly<Record<string, unknown>>,
-    ) {
-      const trace = activeTraces.get(traceId);
-      const span = trace?.spans.get(spanId);
-      if (!trace || !span || trace.retainedEntries >= retention.traceEntryLimit) return;
-      span.events.push({
-        id: `${spanId}:event:${span.events.length}`,
-        timestamp: Date.now(),
-        name,
-        attributes: retainAttributes(Object.entries(attributes), retention),
-      });
-      trace.updatedAt = Date.now();
-      trace.retainedEntries += 1;
-    },
-    log(traceId: string, spanId: string, input: Omit<LiveTelemetryLog, 'id'>) {
-      const trace = activeTraces.get(traceId);
-      const span = trace?.spans.get(spanId);
-      if (!trace || !span || trace.retainedEntries >= retention.traceEntryLimit) return;
-      span.logs.push({ ...input, id: `${spanId}:log:${span.logs.length}` });
-      trace.updatedAt = Date.now();
-      trace.retainedEntries += 1;
-    },
-    endSpan(
-      traceId: string,
-      spanId: string,
-      input: Pick<MutableLiveTelemetrySpan, 'attributes' | 'endedAt' | 'durationMs' | 'status'>,
-    ) {
-      const now = Date.now();
-      const trace = activeTraces.get(traceId);
-      const span = trace?.spans.get(spanId);
-      if (!trace || !span) return;
-      Object.assign(span, input, { phase: 'end' as const });
-      trace.updatedAt = now;
-      recordOperation(trace, span, now);
-      if (trace.rootSpanId !== spanId) return;
-
-      activeTraces.delete(traceId);
-      const completed = serializeLiveTrace(trace, now);
-      if (retention.historyLimit > 0 && !isDashboardTrace(completed)) {
-        completedTraces.unshift({ retainedAt: now, trace: completed });
-      }
-      prune(now);
-    },
-    snapshot(): LiveTelemetrySnapshot {
-      const now = Date.now();
-      prune(now);
-      return {
-        generatedAt: new Date(now).toISOString(),
-        activeTraces: [...activeTraces.values()]
-          .map((trace) => serializeLiveTrace(trace, now))
-          .filter((trace) => !isDashboardTrace(trace)),
-        completedTraces: completedTraces.map(({ trace }) => trace),
-        operations: Array.from(operations.values(), (operation) => Object.assign({}, operation)),
-        calls: Array.from(calls.values(), (call) => Object.assign({}, call)),
-      };
-    },
-  };
-};
-
-type LiveTelemetryStore = ReturnType<typeof makeLiveTelemetryStore>;
+  }
+}
 
 class LiveTelemetrySpanImpl extends Tracer.NativeSpan {
   readonly delegate: Tracer.Span;
   get [delegateKey]() {
     return this.delegate;
   }
-  readonly store: LiveTelemetryStore;
-  readonly retention: LiveTelemetryRetention;
-  readonly startedAt: number;
+  readonly recorder: Recorder;
 
   constructor(
     options: Parameters<Tracer.Tracer['span']>[0],
     delegate: Tracer.Span,
-    store: LiveTelemetryStore,
-    retention: LiveTelemetryRetention,
-    startedAt: number,
+    recorder: Recorder,
   ) {
     super(options);
     this.delegate = delegate;
-    this.store = store;
-    this.retention = retention;
-    this.startedAt = startedAt;
+    this.recorder = recorder;
     this._traceId = delegate.traceId;
     this._spanId = delegate.spanId;
   }
@@ -339,11 +106,13 @@ class LiveTelemetrySpanImpl extends Tracer.NativeSpan {
   override end(endTime: bigint, exit: Exit.Exit<unknown, unknown>) {
     super.end(endTime, exit);
     this.delegate.end(endTime, exit);
-    const durationMs = Number(endTime - this.startTime) / 1_000_000;
-    this.store.endSpan(this.traceId, this.spanId, {
-      attributes: retainAttributes(this.delegate.attributes, this.retention),
-      endedAt: this.startedAt + durationMs,
-      durationMs,
+    this.recorder.record({
+      _tag: 'SpanEnded',
+      at: Date.now(),
+      traceId: this.traceId,
+      spanId: this.spanId,
+      attributes: retainAttributes(this.delegate.attributes, this.recorder.limits),
+      durationMs: Number(endTime - this.startTime) / 1_000_000,
       status: Exit.isSuccess(exit) ? 'success' : 'failure',
     });
   }
@@ -351,13 +120,34 @@ class LiveTelemetrySpanImpl extends Tracer.NativeSpan {
   override attribute(key: string, value: unknown) {
     super.attribute(key, value);
     this.delegate.attribute(key, value);
-    this.store.attribute(this.traceId, this.spanId, key, value);
+    if (key === dashboardAttribute && value === true) {
+      this.recorder.discard(this.traceId);
+      return;
+    }
+    this.recorder.record({
+      _tag: 'SpanAttribute',
+      at: Date.now(),
+      traceId: this.traceId,
+      spanId: this.spanId,
+      key,
+      value:
+        typeof value === 'number' || typeof value === 'boolean'
+          ? value
+          : formatTelemetryValue(value, this.recorder.limits.valueLengthLimit),
+    });
   }
 
   override event(name: string, startTime: bigint, attributes: Record<string, unknown> = {}) {
     super.event(name, startTime, attributes);
     this.delegate.event(name, startTime, attributes);
-    this.store.event(this.traceId, this.spanId, name, attributes);
+    this.recorder.record({
+      _tag: 'SpanEvent',
+      at: Date.now(),
+      traceId: this.traceId,
+      spanId: this.spanId,
+      name,
+      attributes: retainAttributes(Object.entries(attributes), this.recorder.limits),
+    });
   }
 
   override addLinks(...args: Parameters<Tracer.Span['addLinks']>) {
@@ -366,119 +156,89 @@ class LiveTelemetrySpanImpl extends Tracer.NativeSpan {
   }
 }
 
-const makeLiveTelemetryTracer = (
-  delegate: Tracer.Tracer,
-  store: LiveTelemetryStore,
-  retention: LiveTelemetryRetention,
-): Tracer.Tracer =>
+const makeLiveTelemetryTracer = (delegate: Tracer.Tracer, recorder: Recorder): Tracer.Tracer =>
   Tracer.make({
     span(options) {
       const span = delegate.span(optionsForDelegate(options));
-      const startedAt = Date.now();
       const parentSpanId = Option.isSome(options.parent) ? options.parent.value.spanId : undefined;
-      store.startSpan({
-        phase: 'start',
-        name: options.name,
+      recorder.record({
+        _tag: 'SpanStarted',
+        at: Date.now(),
         traceId: span.traceId,
         spanId: span.spanId,
         ...(parentSpanId === undefined ? {} : { parentSpanId }),
+        name: options.name,
         kind: options.kind,
-        attributes: retainAttributes(span.attributes, retention),
-        startedAt,
+        attributes: retainAttributes(span.attributes, recorder.limits),
       });
-      return new LiveTelemetrySpanImpl(options, span, store, retention, startedAt);
+      return new LiveTelemetrySpanImpl(options, span, recorder);
     },
     context: delegate.context,
   });
 
-const makeLiveTelemetryLogger = (store: LiveTelemetryStore, retention: LiveTelemetryRetention) =>
+const makeLiveTelemetryLogger = (recorder: Recorder) =>
   Logger.make((options) => {
     const span = options.fiber.cache.span;
     if (span === undefined) return;
+    const { valueLengthLimit } = recorder.limits;
     const structured = Logger.formatStructured.log(options);
     const messages = Array.isArray(structured.message) ? structured.message : [structured.message];
-    store.log(span.traceId, span.spanId, {
-      timestamp: options.date.getTime(),
+    recorder.record({
+      _tag: 'LogWritten',
+      at: options.date.getTime(),
+      traceId: span.traceId,
+      spanId: span.spanId,
       level: structured.level,
       message: formatTelemetryValue(
-        messages
-          .map((message) => formatTelemetryValue(message, retention.valueLengthLimit))
-          .join(' '),
-        retention.valueLengthLimit,
+        messages.map((message) => formatTelemetryValue(message, valueLengthLimit)).join(' '),
+        valueLengthLimit,
       ),
       ...(structured.cause === undefined
         ? {}
-        : { cause: formatTelemetryValue(structured.cause, retention.valueLengthLimit) }),
+        : { cause: formatTelemetryValue(structured.cause, valueLengthLimit) }),
       annotations: Object.fromEntries(
-        Object.entries(retainAttributes(Object.entries(structured.annotations), retention)).map(
-          ([name, value]) => [name, String(value)],
-        ),
+        Object.entries(
+          retainAttributes(Object.entries(structured.annotations), recorder.limits),
+        ).map(([name, value]) => [name, String(value)]),
       ),
     });
   });
 
 /**
- * Instruments the runtime exclusively for the live interfaces. All retention is
- * bounded by EFFECT_DEBUG_TRACE_LIMIT, EFFECT_DEBUG_COMPLETED_TRACE_TTL,
- * EFFECT_DEBUG_ACTIVE_TRACE_LIMIT, EFFECT_DEBUG_ACTIVE_TRACE_TTL,
- * EFFECT_DEBUG_TRACE_ENTRY_LIMIT, EFFECT_DEBUG_ATTRIBUTE_LIMIT,
- * EFFECT_DEBUG_VALUE_LENGTH_LIMIT and EFFECT_DEBUG_OPERATION_LIMIT.
+ * Records every span, log and span event of the runtime into the `TelemetryStore` you provide, and
+ * reads it back for the dashboard (`LiveTelemetry`). Values are shortened to
+ * `EFFECT_DEBUG_VALUE_LENGTH_LIMIT` characters and `EFFECT_DEBUG_ATTRIBUTE_LIMIT` attributes per
+ * span before the store sees them.
  */
-export const LiveTelemetryLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const retention: LiveTelemetryRetention = {
-      historyLimit: Math.max(
-        0,
-        yield* Config.Number('EFFECT_DEBUG_TRACE_LIMIT').pipe(Config.withDefault(200)),
-      ),
-      completedTraceTtlMs: Duration.toMillis(
-        yield* Config.Duration('EFFECT_DEBUG_COMPLETED_TRACE_TTL').pipe(
-          Config.withDefault(Duration.minutes(30)),
+export const makeLiveTelemetryLayer = <E, R>(store: Layer.Layer<TelemetryStore, E, R>) =>
+  Layer.effectContext(
+    Effect.gen(function* () {
+      const limits: CaptureLimits = {
+        attributeLimit: Math.max(
+          0,
+          yield* Config.Number('EFFECT_DEBUG_ATTRIBUTE_LIMIT').pipe(Config.withDefault(64)),
         ),
-      ),
-      activeTraceLimit: Math.max(
-        0,
-        yield* Config.Number('EFFECT_DEBUG_ACTIVE_TRACE_LIMIT').pipe(Config.withDefault(1_000)),
-      ),
-      activeTraceTtlMs: Duration.toMillis(
-        yield* Config.Duration('EFFECT_DEBUG_ACTIVE_TRACE_TTL').pipe(
-          Config.withDefault(Duration.minutes(5)),
+        valueLengthLimit: Math.max(
+          1,
+          yield* Config.Number('EFFECT_DEBUG_VALUE_LENGTH_LIMIT').pipe(Config.withDefault(4_000)),
         ),
-      ),
-      traceEntryLimit: Math.max(
-        1,
-        yield* Config.Number('EFFECT_DEBUG_TRACE_ENTRY_LIMIT').pipe(Config.withDefault(5_000)),
-      ),
-      attributeLimit: Math.max(
-        0,
-        yield* Config.Number('EFFECT_DEBUG_ATTRIBUTE_LIMIT').pipe(Config.withDefault(64)),
-      ),
-      valueLengthLimit: Math.max(
-        1,
-        yield* Config.Number('EFFECT_DEBUG_VALUE_LENGTH_LIMIT').pipe(Config.withDefault(4_000)),
-      ),
-      operationLimit: Math.max(
-        0,
-        yield* Config.Number('EFFECT_DEBUG_OPERATION_LIMIT').pipe(Config.withDefault(1_000)),
-      ),
-    };
+      };
+      const telemetryStore = yield* TelemetryStore;
+      const delegate = yield* Effect.tracer;
+      const currentLoggers = yield* Logger.CurrentLoggers;
+      const recorder = new Recorder(telemetryStore, limits);
+      const loggers = new Set(currentLoggers);
+      loggers.add(makeLiveTelemetryLogger(recorder));
+      return Context.empty().pipe(
+        Context.add(LiveTelemetry, { snapshot: telemetryStore.snapshot }),
+        Context.add(Tracer.Tracer, makeLiveTelemetryTracer(delegate, recorder)),
+        Context.add(Logger.CurrentLoggers, loggers),
+      );
+    }),
+  ).pipe(Layer.provide(store));
 
-    return Layer.effectContext(
-      Effect.gen(function* () {
-        const delegate = yield* Effect.tracer;
-        const currentLoggers = yield* Logger.CurrentLoggers;
-        const store = makeLiveTelemetryStore(retention);
-        const loggers = new Set(currentLoggers);
-        loggers.add(makeLiveTelemetryLogger(store, retention));
-        return Context.empty().pipe(
-          Context.add(LiveTelemetry, store),
-          Context.add(Tracer.Tracer, makeLiveTelemetryTracer(delegate, store, retention)),
-          Context.add(Logger.CurrentLoggers, loggers),
-        );
-      }),
-    );
-  }),
-);
+/** `makeLiveTelemetryLayer(TelemetryStore.memory)`: everything kept in memory. */
+export const LiveTelemetryLayer = makeLiveTelemetryLayer(memory);
 
 export interface LiveTelemetryHttpOptions {
   /** Where the dashboard is served; its JSON snapshot is at `${path}/api/snapshot.json`. */

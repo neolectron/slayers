@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "start": "slayers-effect-graph -p tsconfig.json -r src -g main.ts=usecase -o node_modules/.cache/effect-graph.json && LOG_LEVEL=Debug EFFECT_DEBUG_SERVICE_GRAPH=node_modules/.cache/effect-graph.json node src/main.ts",
-    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
@@ -21,6 +22,7 @@
     "@effect/language-service": "catalog:",
     "@effect/tsgo": "catalog:",
     "@types/node": "^24.0.0",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "catalog:"
   }
 }

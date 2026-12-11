@@ -1,4 +1,4 @@
-import { Context } from 'effect';
+import { Context, Data, type Effect } from 'effect';
 
 export interface LiveTelemetryLog {
   readonly id: string;
@@ -68,8 +68,13 @@ export interface LiveTelemetrySnapshot {
   readonly calls: ReadonlyArray<LiveTelemetryCall>;
 }
 
-/** Reads what the live telemetry layer retained: running traces and recently completed ones. */
+/** A telemetry store could not answer, such as a database that is down. */
+export class TelemetryStoreError extends Data.TaggedError('TelemetryStoreError')<{
+  readonly cause: unknown;
+}> {}
+
+/** Reads what the telemetry store retained: running traces and recently completed ones. */
 export class LiveTelemetry extends Context.Service<
   LiveTelemetry,
-  { readonly snapshot: () => LiveTelemetrySnapshot }
+  { readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, TelemetryStoreError> }
 >()('@slayers/effect-debug/LiveTelemetry') {}

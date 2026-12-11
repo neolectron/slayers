@@ -316,11 +316,14 @@ export const addDashboardRoutes = ({ path: base }: DashboardOptions) =>
       'GET',
       `${base}/api/snapshot.json`,
       markDashboard.pipe(
-        Effect.andThen(
-          Effect.sync(() =>
-            HttpServerResponse.jsonUnsafe(telemetry.snapshot(), {
-              headers: { 'cache-control': 'no-store' },
-            }),
+        Effect.andThen(telemetry.snapshot),
+        Effect.map((snapshot) =>
+          HttpServerResponse.jsonUnsafe(snapshot, { headers: { 'cache-control': 'no-store' } }),
+        ),
+        // The dashboard keeps its last data and shows "Reconnecting" until the store answers.
+        Effect.catchTag('TelemetryStoreError', (error) =>
+          Effect.logWarning('Telemetry store unavailable', error.cause).pipe(
+            Effect.as(HttpServerResponse.empty({ status: 503 })),
           ),
         ),
       ),

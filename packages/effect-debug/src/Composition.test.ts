@@ -33,7 +33,7 @@ describe.each([
       Effect.gen(function* () {
         const telemetry = yield* LiveTelemetry;
         yield* program;
-        return telemetry.snapshot();
+        return yield* telemetry.snapshot;
       }).pipe(Effect.provide(layer)),
     );
 

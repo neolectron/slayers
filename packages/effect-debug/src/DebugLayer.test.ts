@@ -5,7 +5,7 @@ import { LiveTelemetry } from './LiveTelemetry.ts';
 
 const program = Effect.gen(function* () {
   yield* Effect.logInfo('inside').pipe(Effect.withSpan('Child'), Effect.withSpan('Root'));
-  return (yield* LiveTelemetry).snapshot();
+  return yield* (yield* LiveTelemetry).snapshot;
 });
 
 describe('DebugLayer', () => {
