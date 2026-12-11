@@ -51,7 +51,7 @@ const handler = HttpRouter.toWebHandler(
       ),
       HttpApiBuilder.group(Api, 'documents', (handlers) =>
         handlers
-          .handle('list', () => Effect.succeed('documents').pipe(Policy.withPolicy(readDocuments)))
+          .handle('list', () => Effect.succeed('documents').pipe(Auth.withPolicy(readDocuments)))
           .handle('leak', () => Effect.succeed('documents')),
       ),
     ]),

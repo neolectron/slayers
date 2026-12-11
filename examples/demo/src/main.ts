@@ -81,7 +81,7 @@ const OrderPolicy = {
 const getOrder = Effect.fn('Orders.get')(function* (id: number) {
   const db = yield* Database;
   // Someone else's order answers exactly like a missing one, so order ids don't leak.
-  yield* OrderPolicy.read(id).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
+  yield* OrderPolicy.read(id).pipe(Auth.denyAs(() => new OrderNotFound({ id })));
   yield* Effect.logDebug('loading order').pipe(Effect.annotateLogs({ 'order.id': id }));
   const order = yield* db
     .selectFrom('orders')
@@ -90,7 +90,7 @@ const getOrder = Effect.fn('Orders.get')(function* (id: number) {
     .$call(db.executeTakeFirstOrDie);
   yield* Effect.logInfo(`served ${order.item}`);
   return order;
-}, Policy.withPolicy(OrderPolicy.signedIn));
+}, Auth.withPolicy(OrderPolicy.signedIn));
 
 // --- HTTP --------------------------------------------------------------------------------------
 

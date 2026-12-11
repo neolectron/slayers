@@ -5,18 +5,19 @@ provider: you describe your actors with a Schema, and the library gives you the 
 service, named and traced policies, combinators and a per-request ledger that refuses an answer
 nothing authorized. Its only (peer) dependency is `effect`.
 
-- `@slayers/policy`: the core (`make`, `named`, `any`, `not`, `denyAs`, `withPolicy`, `audit`,
-  `enforce`, `Forbidden`, `PolicyNotEvaluated`).
+- `@slayers/policy`: `make`, which gives your app its `Auth` (everything a use case needs:
+  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), plus what transports use:
+  `enforce`, `audit`, `Forbidden`, `PolicyNotEvaluated`.
 - `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation, `coverage`).
 
 ## 1. Define your actors
 
-Any shape works; a tagged union reads best. `roles` tells the library where an actor's roles come
-from: here an effect that loads them from your storage, or a plain function when they are on the
-actor (`roles: (staff) => staff.roles`).
+Any shape works; a tagged union reads best. Then tell `make` two things about an actor: which user
+it is or acts for (`userId`), and its roles (`roles`, a plain function or an effect that loads
+them). `listRolesOf` stands for your own query, here an `Effect<ReadonlyArray<'admin' | 'sdr'>>`.
 
 ```ts
-import { Context, Effect, Match, Schema } from 'effect';
+import { Effect, Match, Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
 const User = Schema.TaggedStruct('User', { id: Schema.String });
@@ -24,91 +25,71 @@ const Agent = Schema.TaggedStruct('Agent', { runId: Schema.String, onBehalfOf: U
 const System = Schema.TaggedStruct('System', { process: Schema.String });
 const Actor = Schema.Union([User, Agent, System]);
 
-type Role = 'admin' | 'sdr';
-
-/** Your roles, wherever they are stored. */
-class Roles extends Context.Service<
-  Roles,
-  { readonly of: (userId: string) => Effect.Effect<ReadonlyArray<Role>> }
->()('my-app/Roles') {}
-
-const Auth = Policy.make({
-  actor: Actor,
-  key: 'my-app/Auth',
-  // An agent holds the roles of the user it acts for; a system process holds none.
-  roles: (actor) =>
-    Match.valueTags(actor, {
-      User: (user) => Roles.use((roles) => roles.of(user.id)),
-      Agent: (agent) => Roles.use((roles) => roles.of(agent.onBehalfOf.id)),
-      System: () => Effect.succeed([]),
-    }),
-});
-
-/** The id of the user an actor is or acts for. */
+/** The user an actor is or acts for; a system process acts for nobody. */
 const userIdOf = (actor: typeof Actor.Type) =>
   Match.valueTags(actor, {
     User: (user) => user.id,
     Agent: (agent) => agent.onBehalfOf.id,
     System: () => undefined,
   });
+
+const Auth = Policy.make({
+  actor: Actor,
+  key: 'my-app/Auth',
+  userId: userIdOf,
+  roles: listRolesOf,
+});
 ```
 
-`Auth.currentActor.hasRole('admin')` is then an `Effect<boolean, never, CurrentActor | Roles>`:
-it only accepts the roles `roles` returns (`hasRole('owner')` is a type error here), and needs what
-`roles` needs. Without `roles`, an application has no roles and `hasRole` takes none. Tell actors
-apart with `Match` and `Schema.is`, never by reading `_tag` yourself.
+On the current actor, `yield* Auth.currentActor.hasRole('admin')` is then typed with your roles
+(`hasRole('owner')` is a type error here) and needs what `roles` needs, and
+`yield* Auth.currentActor.userId` is the user id, or `Forbidden` for a system process. Without
+`roles`, `hasRole` takes no role; without `userId`, `userId` is always `Forbidden`. When the roles
+are on the actor, `roles: (staff) => staff.roles` works too.
+
+Tell actors apart with `Match` and `Schema.is`, never by reading `_tag` yourself.
 
 `Auth` is typed from the schema, with no type argument or declaration merging:
 
-| Member                               | What it is                                                                                               |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `Auth.CurrentActor`                  | The `Context.Service` holding the actor. Its identifier type is `typeof Auth.CurrentActor.Identifier`.   |
-| `Auth.currentActor`                  | `Effect<Actor, never, CurrentActor>`.                                                                    |
-| `Auth.currentActor.hasRole('admin')` | `Effect<boolean>`: whether the current actor holds one of these roles, read with `roles`. Typed from it. |
-| `Auth.provide(actor)`                | Pipeable: runs an effect as `actor`.                                                                     |
-| `Auth.refine(User)`                  | The current actor narrowed to one member, or `Forbidden`. Not a policy.                                  |
-| `Auth.policy(name, allows)`          | A named policy from an `Effect<boolean>` (such as `hasRole`) or a predicate over the actor.              |
-| `Auth.policyEffect(name, allows)`    | A named policy from an effectful predicate: it may read services and fail.                               |
+| Member                               | What it is                                                                   |
+| ------------------------------------ | ---------------------------------------------------------------------------- |
+| `Auth.currentActor`                  | `Effect<Actor, never, CurrentActor>`.                                        |
+| `Auth.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.   |
+| `Auth.currentActor.userId`           | `Effect<string, Forbidden>`: the user it is or acts for, read with `userId`. |
+| `Auth.provide(actor)`                | Pipeable: runs an effect as `actor`.                                         |
+| `Auth.refine(User)`                  | The current actor narrowed to one member, or `Forbidden`. Not a policy.      |
+| `Auth.policy(name, allows)`          | A named policy from an `Effect<boolean>` or a predicate over the actor.      |
+| `Auth.policyEffect(name, allows)`    | A named policy from `(actor) => Effect<boolean>`.                            |
+| `Auth.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                       |
+| `Auth.any(first, second)`            | `first`, or `second` when `first` is forbidden.                              |
+| `Auth.not(policy)`                   | Allows what `policy` forbids.                                                |
+| `Auth.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.            |
+| `Auth.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.          |
 
 ## 2. Define policies
 
 Policies are plain values, or functions when they take arguments. Name them after permissions,
 and keep "every" and "own" apart: `order:read` and `order:read-own` are two things you grant
-separately.
+separately. `OrderService` stands for your own data access.
 
 ```ts
-/** Which orders a list may return. */
-type OrderScope = Data.TaggedEnum<{ All: {}; Own: { readonly owner: string } }>;
-const OrderScope = Data.taggedEnum<OrderScope>();
-
-class Orders extends Context.Service<
-  Orders,
-  {
-    readonly ownerOf: (id: string) => Effect.Effect<string | undefined>;
-    readonly find: (id: string) => Effect.Effect<Order>;
-    readonly list: (scope: OrderScope) => Effect.Effect<ReadonlyArray<Order>>;
-  }
->()('my-app/Orders') {}
-
 const OrderPolicy = {
-  /** Any order: a role of the current actor. */
+  /** Any order: a role. */
   read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
-  /** One's own order: it needs the order's owner, so it is an effect. */
+  /** One's own order: compares the order's owner with the current user. */
   readOwn: (orderId: string) =>
-    Auth.policyEffect('order:read-own', (actor) =>
-      Orders.use((orders) => orders.ownerOf(orderId)).pipe(
-        Effect.map((owner) => owner !== undefined && owner === userIdOf(actor)),
-      ),
+    Auth.policy(
+      'order:read-own',
+      Effect.gen(function* () {
+        const owner = yield* OrderService.ownerOf(orderId);
+        const userId = yield* Auth.currentActor.userId;
+        return owner === userId;
+      }),
     ),
-  /** Every order: succeeds with the scope `All`. */
-  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')).pipe(
-    Effect.as(OrderScope.All()),
-  ),
-  /** One's own orders: succeeds with the scope `Own`, filtered on the actor's user. */
-  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')).pipe(
-    Effect.andThen(Auth.currentActor),
-    Effect.map((actor) => OrderScope.Own({ owner: userIdOf(actor) ?? '' })),
-  ),
+  /** Listing every order: a role. */
+  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  /** Listing one's own orders: a role; the use case passes the current user to the query. */
+  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
   refund: Auth.policy(
     'order:refund',
@@ -118,12 +99,9 @@ const OrderPolicy = {
 };
 ```
 
-- A **role check** gives `Auth.policy` an `Effect<boolean>`, here `Auth.currentActor.hasRole`.
-  `Auth.policy` also takes a plain predicate over the actor, `(actor) => boolean`.
-- An **ownership check** needs data, so it is an effect: `Auth.policyEffect(name, (actor) =>
-Effect<boolean>)`. It may use services (here `Orders`, your repository) and fail.
-- A policy can **succeed with a value**. A list has no single order to check, so `list` and
-  `listOwn` succeed with the scope the actor may see: `All`, or `Own` with the actor's user id.
+- A **role check** gives `Auth.policy` an `Effect<boolean>`: `Auth.currentActor.hasRole('admin')`.
+- An **ownership check** is an effect that reads data: `readOwn` compares the order's owner with
+  `Auth.currentActor.userId`.
 - `refund` also checks the **kind of actor**, with `Auth.refine` (below): an assistant holds the
   roles of the admin it acts for, but may not refund.
 
@@ -139,31 +117,39 @@ the check is the authorization, as `refund` does.
 
 ## 3. Apply them in use cases
 
-`yield*` a policy inside the use case, or pipe `Policy.withPolicy(policy)` onto an `Effect.fn`.
-`Policy.any(first, second)` succeeds with the first alternative not forbidden (other errors stop
-it; denied alternatives do not mark the trace as failed), and `Policy.not(policy)` inverts one.
+`yield*` a policy inside the use case, or pipe `Auth.withPolicy(policy)` onto an `Effect.fn`.
+`Auth.any(first, second)` succeeds with the first alternative not forbidden (other errors stop
+it; denied alternatives do not mark the trace as failed).
 
 ```ts
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
-  // Any order with `order:read`, or one's own with `order:read-own`.
-  yield* Policy.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  // Any order with `order:read`, else one's own with `order:read-own`.
+  yield* Auth.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
     // Someone else's order answers like a missing one, so order ids don't leak.
-    Policy.denyAs(() => new OrderNotFound({ orderId })),
+    Auth.denyAs(() => new OrderNotFound({ orderId })),
   );
-  return yield* Orders.use((orders) => orders.find(orderId));
+  return yield* OrderService.find(orderId);
 });
 
 const listOrders = Effect.fn('Orders.list')(function* () {
-  // All orders with `order:list`, else one's own with `order:list-own`, else Forbidden.
-  const scope = yield* Policy.any(OrderPolicy.list, OrderPolicy.listOwn);
-  return yield* Orders.use((orders) => orders.list(scope));
+  // Every order with `order:list`, else one's own with `order:list-own`, else Forbidden.
+  return yield* Auth.any(
+    OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
+    OrderPolicy.listOwn.pipe(
+      Effect.andThen(Auth.currentActor.userId),
+      Effect.andThen((userId) => OrderService.listOwn(userId)),
+    ),
+  );
 });
 ```
 
+A list has no single order to check, so `listOrders` picks the query with the policy that
+allowed: `listAll()` for `order:list`, `listOwn(userId)` for `order:list-own`.
+
 **Ownership denial → not found.** When a policy proves the caller does not own a resource, a 403
-tells them the id exists. Map that denial with `Policy.denyAs(() => new XNotFound(...))`, so a
+tells them the id exists. Map that denial with `Auth.denyAs(() => new XNotFound(...))`, so a
 foreign id and a missing one answer the same.
 
 These examples run as a test: [`Readme.test.ts`](src/Readme.test.ts).

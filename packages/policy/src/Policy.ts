@@ -72,14 +72,14 @@ const expectingDenial = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
  * Names `self` as the policy `name`. It runs in a `Policy.<name>` span annotated with its decision
  * and counts as an evaluated policy for every open `audit`.
  */
-export const named = <A, E, R>(name: string, self: Effect.Effect<A, E, R>) =>
+const named = <A, E, R>(name: string, self: Effect.Effect<A, E, R>) =>
   Effect.flatMap(Ledgers, (ledgers) => {
     for (const ledger of ledgers) ledger.push(name);
     return self.pipe(traced(`Policy.${name}`, name));
   });
 
 /** Succeeds with `first`, or with `second` when `first` is forbidden. Other failures stop there. */
-export const any = <A1, E1, R1, A2, E2, R2>(
+const any = <A1, E1, R1, A2, E2, R2>(
   first: Effect.Effect<A1, E1, R1>,
   second: Effect.Effect<A2, E2, R2>,
 ) =>
@@ -89,7 +89,7 @@ export const any = <A1, E1, R1, A2, E2, R2>(
   );
 
 /** Allows exactly what `policy` forbids, and forbids what it allows. */
-export const not = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
+const not = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
   expectingDenial(policy).pipe(
     Effect.matchEffect({
       onFailure: (error) => (isForbidden(error) ? Effect.void : Effect.fail(error)),
@@ -99,13 +99,13 @@ export const not = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
   );
 
 /** Replaces a denial of `self` with `onDenied`, such as a not-found error that does not reveal the resource exists. */
-export const denyAs =
+const denyAs =
   <E2>(onDenied: () => E2) =>
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
     Effect.catchIf(self, isForbidden, () => Effect.fail(onDenied()));
 
 /** Runs `policy` before `self`; pipeable onto a use case or an `Effect.fn`. */
-export const withPolicy =
+const withPolicy =
   <A, E, R>(policy: Effect.Effect<A, E, R>) =>
   <A2, E2, R2>(self: Effect.Effect<A2, E2, R2>) =>
     Effect.andThen(policy, self);
@@ -160,18 +160,24 @@ declare const CurrentActorTypeId: unique symbol;
  * `roles` says where an actor's roles come from: read off the actor, or an effect that loads them
  * (from your database…). `Auth.currentActor.hasRole` is then typed with them, and requires what
  * that effect requires. Without it, an application has no roles and `hasRole` takes none.
+ *
+ * `userId` says which user an actor is or acts for: `Auth.currentActor.userId` is then that id,
+ * or `Forbidden` for an actor that acts for no user (a system process). Without it, `userId` is
+ * always `Forbidden`.
  */
 export const make = <
   S extends Schema.Top,
   Role extends string = never,
   RolesError = never,
   RolesRequirements = never,
+  UserId extends string = never,
 >(options: {
   readonly actor: S;
   readonly key: string;
   readonly roles?: (
     actor: S['Type'],
   ) => ReadonlyArray<Role> | Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements>;
+  readonly userId?: (actor: S['Type']) => UserId | undefined;
 }) => {
   const CurrentActor = Context.Service<CurrentActor<S['Type']>, S['Type']>(
     `${options.key}/CurrentActor`,
@@ -201,9 +207,11 @@ export const make = <
     /** The service holding the actor a request, a tool call or a job runs as. */
     CurrentActor,
     /**
-     * The actor the current effect runs as, with checks on it:
-     * `yield* Auth.currentActor.hasRole('admin')` is whether it holds one of these roles, read
-     * with `make`'s `roles` and typed from them.
+     * The actor the current effect runs as, and what `make` knows about it:
+     * - `yield* Auth.currentActor.hasRole('admin')`: whether it holds one of these roles, read with
+     *   `make`'s `roles` and typed from them;
+     * - `yield* Auth.currentActor.userId`: the user it is or acts for, read with `make`'s `userId`,
+     *   or `Forbidden` when it acts for none.
      */
     currentActor: Object.assign(
       Effect.map(CurrentActor, (actor) => actor),
@@ -214,6 +222,10 @@ export const make = <
           Effect.flatMap(CurrentActor, (actor) =>
             Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
           ),
+        userId: Effect.flatMap(CurrentActor, (actor) => {
+          const id = options.userId?.(actor);
+          return id === undefined ? Effect.fail(forbidden) : Effect.succeed(id);
+        }) as Effect.Effect<UserId, Forbidden, CurrentActor<S['Type']>>,
       },
     ),
     /** Runs `self` as `actor`. */
@@ -245,5 +257,15 @@ export const make = <
           ),
         ),
       ),
+    /** Names any effect as the policy `name`: its span, its decision, and it counts for `enforce`. */
+    named,
+    /** Succeeds with `first`, or with `second` when `first` is forbidden. Other failures stop there. */
+    any,
+    /** Allows exactly what `policy` forbids, and forbids what it allows. */
+    not,
+    /** Replaces a denial with `onDenied`, such as a not-found error that hides that the resource exists. */
+    denyAs,
+    /** Runs `policy` before `self`; pipeable onto a use case or the last argument of an `Effect.fn`. */
+    withPolicy,
   };
 };

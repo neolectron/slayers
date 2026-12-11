@@ -39,10 +39,10 @@ const DocumentPolicy = {
 
 const editDocument = Effect.fn('editDocument')(function* (documentId: string) {
   yield* DocumentPolicy.edit(documentId).pipe(
-    Policy.denyAs(() => new DocumentNotFound({ documentId })),
+    Auth.denyAs(() => new DocumentNotFound({ documentId })),
   );
   return `edited ${documentId}`;
-}, Policy.withPolicy(DocumentPolicy.manage));
+}, Auth.withPolicy(DocumentPolicy.manage));
 
 describe('Policy', () => {
   it.effect('allows what a policy allows and forbids the rest', () =>
@@ -77,7 +77,7 @@ describe('Policy', () => {
 
   it.effect('falls back to the second alternative only when the first is forbidden', () =>
     Effect.gen(function* () {
-      const scope = Policy.any(
+      const scope = Auth.any(
         DocumentPolicy.administer.pipe(Effect.as('all' as const)),
         DocumentPolicy.manage.pipe(Effect.as('own' as const)),
       );
@@ -85,7 +85,7 @@ describe('Policy', () => {
       assert.strictEqual(adminScope, 'all');
       const aliceScope = yield* scope.pipe(Auth.provide(alice));
       assert.strictEqual(aliceScope, 'own');
-      const failure = yield* Policy.any(
+      const failure = yield* Auth.any(
         Effect.fail(new DocumentNotFound({ documentId: 'x' })),
         DocumentPolicy.manage,
       ).pipe(Auth.provide(alice), Effect.flip);
@@ -95,7 +95,7 @@ describe('Policy', () => {
 
   it.effect('inverts a policy with not', () =>
     Effect.gen(function* () {
-      const notAdmin = Policy.not(DocumentPolicy.administer);
+      const notAdmin = Auth.not(DocumentPolicy.administer);
       const aliceCheck = yield* notAdmin.pipe(Auth.provide(alice), Effect.exit);
       assert.isTrue(Exit.isSuccess(aliceCheck));
       const adminError = yield* notAdmin.pipe(Auth.provide(admin), Effect.flip);
@@ -128,13 +128,13 @@ describe('Policy', () => {
       assert.include(String(unchecked), 'documents.list completed without evaluating any policy');
 
       const listed = yield* Effect.succeed('data').pipe(
-        Policy.withPolicy(DocumentPolicy.manage),
+        Auth.withPolicy(DocumentPolicy.manage),
         Policy.enforce('documents.list'),
         Auth.provide(alice),
       );
       assert.strictEqual(listed, 'data');
       const denied = yield* Effect.succeed('data').pipe(
-        Policy.withPolicy(DocumentPolicy.manage),
+        Auth.withPolicy(DocumentPolicy.manage),
         Policy.enforce('documents.list'),
         Auth.provide(robot),
         Effect.flip,
@@ -160,8 +160,8 @@ describe('Policy', () => {
 
       yield* run(DocumentPolicy.manage, alice);
       yield* run(DocumentPolicy.manage, robot);
-      yield* run(Policy.any(DocumentPolicy.administer, DocumentPolicy.manage), alice);
-      yield* run(Policy.any(Effect.die('database unavailable'), DocumentPolicy.manage), alice);
+      yield* run(Auth.any(DocumentPolicy.administer, DocumentPolicy.manage), alice);
+      yield* run(Auth.any(Effect.die('database unavailable'), DocumentPolicy.manage), alice);
 
       assert.deepStrictEqual(
         spans.map((span) => ({

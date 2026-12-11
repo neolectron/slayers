@@ -157,32 +157,27 @@ import * as Policy from '@slayers/policy';
 const Auth = Policy.make({
   actor: Actor, // your Schema of users, agents…
   key: 'app/Auth',
-  roles: (actor) => Roles.use((roles) => roles.of(actor)), // your roles, typed into hasRole
+  userId: (actor) => actor.id, // the user it is or acts for: Auth.currentActor.userId
+  roles: (actor) => listRolesOf(actor), // your query, typed into Auth.currentActor.hasRole
 });
 
-/** Which orders a list may return. */
-type OrderScope = Data.TaggedEnum<{ All: {}; Own: { readonly owner: string } }>;
-const OrderScope = Data.taggedEnum<OrderScope>();
-
 const OrderPolicy = {
-  /** Any order: a role of the current actor. */
+  /** Any order: a role. */
   read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
-  /** One's own order: it needs the order's owner, so it is an effect. */
+  /** One's own order: compares the order's owner with the current user. */
   readOwn: (orderId: string) =>
-    Auth.policyEffect('order:read-own', (actor) =>
-      Orders.use((orders) => orders.ownerOf(orderId)).pipe(
-        Effect.map((owner) => owner !== undefined && owner === userIdOf(actor)),
-      ),
+    Auth.policy(
+      'order:read-own',
+      Effect.gen(function* () {
+        const owner = yield* OrderService.ownerOf(orderId);
+        const userId = yield* Auth.currentActor.userId;
+        return owner === userId;
+      }),
     ),
-  /** Every order: succeeds with the scope `All`. */
-  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')).pipe(
-    Effect.as(OrderScope.All()),
-  ),
-  /** One's own orders: succeeds with the scope `Own`, filtered on the actor's user. */
-  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')).pipe(
-    Effect.andThen(Auth.currentActor),
-    Effect.map((actor) => OrderScope.Own({ owner: userIdOf(actor) ?? '' })),
-  ),
+  /** Listing every order: a role. */
+  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  /** Listing one's own orders: a role; the use case passes the current user to the query. */
+  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
   refund: Auth.policy(
     'order:refund',
@@ -194,24 +189,28 @@ const OrderPolicy = {
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
-  // Any order with `order:read`, or one's own with `order:read-own`.
-  yield* Policy.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  // Any order with `order:read`, else one's own with `order:read-own`.
+  yield* Auth.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
     // Someone else's order answers like a missing one, so order ids don't leak.
-    Policy.denyAs(() => new OrderNotFound({ orderId })),
+    Auth.denyAs(() => new OrderNotFound({ orderId })),
   );
-  return yield* Orders.use((orders) => orders.find(orderId));
+  return yield* OrderService.find(orderId);
 });
 
 const listOrders = Effect.fn('Orders.list')(function* () {
-  // All orders with `order:list`, else one's own with `order:list-own`, else Forbidden.
-  const scope = yield* Policy.any(OrderPolicy.list, OrderPolicy.listOwn);
-  return yield* Orders.use((orders) => orders.list(scope));
+  // Every order with `order:list`, else one's own with `order:list-own`, else Forbidden.
+  return yield* Auth.any(
+    OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
+    OrderPolicy.listOwn.pipe(
+      Effect.andThen(Auth.currentActor.userId),
+      Effect.andThen((userId) => OrderService.listOwn(userId)),
+    ),
+  );
 });
 ```
 
-`Roles` and `Orders` are your services, and `userIdOf` a small helper over your actor type
-([full example](packages/policy/README.md#1-define-your-actors)). A policy is a named check: an
-effect or a predicate, and it may succeed with a value, like the list scope here.
+`listRolesOf` and `OrderService` stand for your own data access
+([full example](packages/policy/README.md)). Everything a use case needs is on `Auth`.
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and
