@@ -161,6 +161,57 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       }),
     );
 
+    it.effect('keeps the classic callback form: transaction((trx) => …)', () =>
+      Effect.gen(function* () {
+        const db = yield* DatabaseService;
+
+        const rows = yield* db.transaction((trx) =>
+          Effect.gen(function* () {
+            yield* trx
+              .insertInto('settings')
+              .values({ key: 'trx', value: 'one' })
+              .$call(trx.execute);
+            yield* trx
+              .savepoint('optional')((savepoint) =>
+                savepoint
+                  .insertInto('settings')
+                  .values({ key: 'discarded', value: 'two' })
+                  .$call(savepoint.execute)
+                  .pipe(Effect.andThen(Effect.fail('undo'))),
+              )
+              .pipe(Effect.ignore);
+            return yield* trx.selectFrom('settings').select('key').$call(trx.execute);
+          }),
+        );
+        yield* db
+          .transactionWith({ isolationLevel: 'serializable' })((trx) =>
+            trx.insertInto('settings').values({ key: 'rolled', value: 'back' }).$call(trx.execute),
+          )
+          .pipe(Effect.andThen(Effect.fail('after')), db.transaction, Effect.ignore);
+
+        expect(rows).toEqual([{ key: 'trx' }]);
+        expect(yield* settingKeys).toEqual(['trx']);
+        const begin = statements.find((statement) => statement.sql.startsWith('begin'));
+        const insert = statements.find((statement) => statement.sql.startsWith('insert'));
+        expect(insert?.connection).toBe(begin?.connection);
+      }),
+    );
+
+    it.effect('types both forms exactly', () =>
+      Effect.gen(function* () {
+        const db = yield* DatabaseService;
+        const work = Effect.succeed(1).pipe(Effect.andThen(Effect.fail('domain' as const)));
+
+        const piped: Effect.Effect<number, 'domain' | SqlError> = work.pipe(db.transaction);
+        const called: Effect.Effect<number, 'domain' | SqlError> = db.transaction(work);
+        const callback: Effect.Effect<number, 'domain' | SqlError> = db.transaction(() => work);
+
+        for (const effect of [piped, called, callback]) {
+          expect(yield* Effect.flip(effect)).toBe('domain');
+        }
+      }),
+    );
+
     it.effect('makes a whole Effect.fn one transaction with transactional', () =>
       Effect.gen(function* () {
         const placeOrder = Effect.fn('Orders.place')(function* (key: string) {

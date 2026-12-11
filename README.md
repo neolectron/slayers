@@ -60,7 +60,7 @@ const LoggerLayer = Layer.unwrap(
   Config.String('NODE_ENV').pipe(
     Config.withDefault('development'),
     Effect.map((env) =>
-      env === 'development' ? PrettyLogger.PrettyLoggerLayer : PrettyLogger.JsonLoggerLayer,
+      env === 'development' ? PrettyLogger.PrettyLoggerLayer : Logger.layer([Logger.consoleJson]),
     ),
   ),
 );
@@ -80,22 +80,22 @@ class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>(
   static readonly layer = Layer.effect(this, EffectKysely.scoped(connect)); // destroyed with its scope
 }
 
-// A repository function: it knows the database, not whether a transaction is open.
-const insertOrder = (order: NewOrder) =>
-  Database.use((db) => db.insertInto('orders').values(order).$call(db.execute));
-
-const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
-  const db = yield* Database;
-  yield* insertOrder(order); // joins the transaction, no `trx` passed around
-  yield* reserveStock(order); // and so does every query this one runs
-  yield* db.afterCommit(sendConfirmation(order)); // only once the transaction commits
-}, EffectKysely.transactional(Database)); // the whole use case is one transaction
+yield *
+  db.transaction((trx) =>
+    Effect.gen(function* () {
+      // BEGIN
+      yield* trx.insertInto('orders').values(order).$call(trx.execute);
+      yield* reserveStock(order); // a function that never sees `trx` joins too
+      yield* trx.afterCommit(sendConfirmation(order)); // only once committed
+      // COMMIT, or ROLLBACK if anything above failed
+    }),
+  );
 ```
 
 Inside a transaction, every query run through `db`, at any depth of the call stack, uses that
-transaction's connection. Wrap a part of a program with `effect.pipe(db.transaction)`, or a whole
-`Effect.fn` with `EffectKysely.transactional(Database)`. A failure, a defect or an
-interruption rolls it back. A transaction inside a transaction becomes a savepoint. PostgreSQL
+transaction's connection, so you can also skip the callback: `effect.pipe(db.transaction)`, or
+`EffectKysely.transactional(Database)` as the last argument of an `Effect.fn` to make its body one
+transaction. A failure, a defect or an interruption rolls it back. A transaction inside a transaction becomes a savepoint. PostgreSQL
 errors become `SqlError`s with a reason you can match, like `UniqueViolation`.
 [More](packages/effect-kysely/README.md).
 

@@ -487,14 +487,6 @@ export const makePrettyLoggerLayer = (write: PrettySpanWriter = writeToConsole) 
 /** `makePrettyLoggerLayer()`, writing to the console: failed traces to stderr, others to stdout. */
 export const PrettyLoggerLayer = makePrettyLoggerLayer();
 
-/** Replaces Effect's default console logger with one JSON line per log, keeping the other loggers. */
-export const JsonLoggerLayer = Layer.effect(
-  Logger.CurrentLoggers,
-  Effect.map(Logger.CurrentLoggers, (current) =>
-    withoutDefaultLoggers(current).add(Logger.consoleJson),
-  ),
-);
-
 /** The minimum log level from `LOG_LEVEL`, `Info` (Effect's own default) when unset. */
 export const LogLevelLayer = Layer.unwrap(
   Effect.map(Config.LogLevel('LOG_LEVEL').pipe(Config.withDefault('Info')), (level) =>

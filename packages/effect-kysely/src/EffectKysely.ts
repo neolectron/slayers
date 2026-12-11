@@ -55,7 +55,23 @@ export interface EffectExecutor {
 
 type AfterCommitEffect = Effect.Effect<void>;
 
-type InTransaction = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | SqlError, R>;
+/**
+ * Runs an effect in a transaction (or a savepoint). Two forms, same behavior:
+ * - `db.transaction((trx) => effect)`: the classic callback. `trx` is the database itself, so
+ *   `trx.insertInto(…)` and `db.insertInto(…)` run on the same transaction connection.
+ * - `db.transaction(effect)` or `effect.pipe(db.transaction)`: no callback, nothing to name.
+ */
+export type InTransaction<DB> = <
+  X extends
+    | Effect.Effect<unknown, unknown, unknown>
+    | ((trx: EffectKysely<DB>) => Effect.Effect<unknown, unknown, unknown>),
+>(
+  effectOrUse: X,
+) => Transacted<X extends (trx: never) => infer F ? F : X>;
+
+/** The effect a transaction returns: the wrapped one, which may also fail with `SqlError`. */
+export type Transacted<F> =
+  F extends Effect.Effect<infer A, infer E, infer R> ? Effect.Effect<A, E | SqlError, R> : never;
 
 export interface EffectKysely<DB>
   extends
@@ -77,11 +93,11 @@ export interface EffectKysely<DB>
    * and rolls back when it fails, dies or is interrupted. Inside another transaction it becomes a
    * savepoint. Pipeable: `effect.pipe(db.transaction)`, or the last argument of `Effect.fn`.
    */
-  transaction: InTransaction;
+  transaction: InTransaction<DB>;
   /** `transaction` with an isolation level, an access mode or retries of retryable failures. */
-  transactionWith: (options: TransactionOptions) => InTransaction;
+  transactionWith: (options: TransactionOptions) => InTransaction<DB>;
   /** Runs `effect` in a savepoint of the current transaction: a failure only undoes its own writes. */
-  savepoint: (label: string) => InTransaction;
+  savepoint: (label: string) => InTransaction<DB>;
   /**
    * Runs `effect` once the current transaction commits, and never if the scope that registered it
    * rolls back. Outside a transaction there is nothing to wait for: it runs at once.
@@ -155,12 +171,25 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
   const withTables = kysely.withTables.bind(kysely);
   const executeAll = execute(kysely, routing);
   const takeFirstOrError = executeTakeFirstOrError(executeAll);
-  const transactionWith =
-    (options: TransactionOptions): InTransaction =>
-    (effect) =>
-      runTransaction(() => kysely.startTransaction(), routing.current, options, effect);
+  // Filled by `Object.assign` below: the callback form hands this very object to its callback.
+  let self: EffectKysely<DB> | undefined;
+  const inTransaction =
+    (
+      run: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | SqlError, R>,
+    ): InTransaction<DB> =>
+    (effectOrUse) =>
+      // The signature carries the types; inside, both forms are an effect of unknowns.
+      run(
+        Effect.isEffect(effectOrUse)
+          ? effectOrUse
+          : Effect.suspend(() => effectOrUse(self as EffectKysely<DB>)),
+      ) as never;
+  const transactionWith = (options: TransactionOptions) =>
+    inTransaction((effect) =>
+      runTransaction(() => kysely.startTransaction(), routing.current, options, effect),
+    );
 
-  return Object.assign(kysely, {
+  self = Object.assign(kysely, {
     execute: executeAll,
     executeTakeFirstOrUndefined: <O>(query: Query<O>) =>
       executeAll(query).pipe(Effect.map((rows) => rows[0])),
@@ -170,14 +199,14 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
     stream: stream(kysely, routing),
     transaction: transactionWith({}),
     transactionWith,
-    savepoint:
-      (label: string): InTransaction =>
-      (effect) =>
+    savepoint: (label: string) =>
+      inTransaction((effect) =>
         Effect.flatMap(routing.current, (frame) =>
           frame === undefined
             ? Effect.die(new Error(`savepoint ${label} needs a transaction`))
             : runSavepoint(frame, routing.current, label, effect),
         ),
+      ),
     afterCommit: (effect: AfterCommitEffect) =>
       Effect.flatMap(routing.current, (frame) =>
         frame === undefined
@@ -192,6 +221,7 @@ const make = <DB>(kysely: Kysely<DB>, routing: Routing<DB>): EffectKysely<DB> =>
     withSchema: (schema: string) => derive(withSchema(schema)),
     withTables: <T extends Record<string, Record<string, unknown>>>() => derive(withTables<T>()),
   });
+  return self;
 };
 
 /**

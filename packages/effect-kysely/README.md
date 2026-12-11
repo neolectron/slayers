@@ -30,34 +30,62 @@ const findOrder = (id: number) =>
 
 ## Transactions
 
+A transaction is an effect you wrap. It **begins** when the wrapped effect starts and **commits**
+when it succeeds; it **rolls back** if it fails, dies or is interrupted. Two ways to write it.
+
+The classic callback, as in Kysely:
+
 ```ts
-// A repository function: it knows the database, not whether a transaction is open.
+yield* db.transaction((trx) =>
+  Effect.gen(function* () {
+    // BEGIN
+    yield* trx.insertInto('orders').values(order).$call(trx.execute);
+    yield* trx.updateTable('stock').set(…).where(…).$call(trx.execute);
+    // COMMIT, or ROLLBACK if anything above failed
+  }),
+);
+```
+
+Or without `trx`. Inside a transaction, every query run through `db`, at any depth of the call
+stack, runs on the transaction's connection, so functions deep down don't need a `trx` argument:
+
+```ts
+// Repository functions: they know the database, not whether a transaction is open.
 const insertOrder = (order: NewOrder) =>
   Database.use((db) => db.insertInto('orders').values(order).$call(db.execute));
+const reserveStock = (order: NewOrder) =>
+  Database.use((db) => db.updateTable('stock').set(…).where(…).$call(db.execute));
 
-const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
-  const db = yield* Database;
+yield* Effect.gen(function* () {
+  // BEGIN
   yield* insertOrder(order); // joins the transaction
-  yield* reserveStock(order); // and so does every query this one runs
-  yield* db.afterCommit(sendConfirmation(order)); // only once the transaction commits
+  yield* reserveStock(order); // so does this one
+  // COMMIT, or ROLLBACK
+}).pipe(db.transaction);
+```
+
+When the whole use case is the transaction, put it on the `Effect.fn` itself. The function body is
+the transaction: BEGIN on its first line, COMMIT after its last:
+
+```ts
+const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
+  yield* insertOrder(order);
+  yield* reserveStock(order);
 }, EffectKysely.transactional(Database));
 ```
 
-Inside a transaction, every query run through `db` (or a `db.withSchema(…)` derived from it), at
-any depth of the call stack, runs on that transaction's connection. Nothing to pass down.
+| API                                    | What it does                                                                                     |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `db.transaction((trx) => effect)`      | The classic form. `trx` is `db` itself: both run on the transaction's connection.                |
+| `db.transaction(effect)`               | The same without a callback. Pipeable: `effect.pipe(db.transaction)`.                            |
+| `EffectKysely.transactional(Database)` | As the last argument of an `Effect.fn`: the function body is the transaction.                    |
+| `db.transactionWith(options)`          | Either form with `isolationLevel`, `accessMode`, or `retry` (retryable `SqlError`s only).        |
+| `db.savepoint(label)`                  | Either form: a failure inside only undoes its own writes. A `transaction` inside one is one too. |
+| `db.afterCommit(effect)`               | Runs once the outer transaction commits, never if its scope rolled back; at once outside one.    |
+| `db.inTransaction`                     | `Effect<boolean>`.                                                                               |
 
-| API                                    | What it does                                                                                      |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `db.transaction(effect)`               | Runs `effect` in a transaction. Pipeable: `effect.pipe(db.transaction)`.                          |
-| `EffectKysely.transactional(Database)` | The same, as the last argument of an `Effect.fn`: the whole use case is one transaction.          |
-| `db.transactionWith(options)`          | With `isolationLevel`, `accessMode`, or `retry` (re-runs on retryable `SqlError`s only).          |
-| `db.savepoint(label)`                  | Pipeable: a failure inside only undoes its own writes. A `transaction` inside one is a savepoint. |
-| `db.afterCommit(effect)`               | Runs once the outer transaction commits, never if its scope rolled back; at once outside one.     |
-| `db.inTransaction`                     | `Effect<boolean>`.                                                                                |
-
-A transaction commits when its effect succeeds and rolls back when it fails, dies or is
-interrupted. It is delimited by the effect you wrap: Effect's context is lexical, so there is no
-"begin here, commit somewhere else" pair of calls; wrap the code that must be atomic.
+There is no separate `begin()` and `commit()`: the wrapped effect is the transaction, so it can't
+be left open by an early return, a thrown error or an interruption.
 
 How it works: the current transaction is fiber state. Each query gets an abort signal from its
 fiber; the adapter registers that signal with the current transaction, and the database's

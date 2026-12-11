@@ -25,11 +25,11 @@ Effect.runFork(program.pipe(Effect.provide(PrettyLogger.PrettyLoggerLayer)));
 | ------------------------------ | ------------------------------------------------------------------------------ |
 | `PrettyLoggerLayer`            | Replaces Effect's console logger with the span trees.                          |
 | `makePrettyLoggerLayer(write)` | The span trees, handed to `write` (a file, a test buffer…) instead of console. |
-| `JsonLoggerLayer`              | Replaces Effect's console logger with one JSON line per log.                   |
 | `LogLevelLayer`                | The minimum log level from `LOG_LEVEL`, `Info` when unset.                     |
 | `withErrorLogging`             | Logs a failure's cause before it propagates; ignores interruptions.            |
 
-Both logger layers keep the other loggers you installed (an OpenTelemetry exporter…).
+`PrettyLoggerLayer` keeps the other loggers you installed (an OpenTelemetry exporter…). For JSON
+lines, use Effect's own `Logger.layer([Logger.consoleJson])`.
 
 | Config                       | Default | Effect                                        |
 | ---------------------------- | ------- | --------------------------------------------- |
@@ -47,7 +47,7 @@ const LoggerLayer = Layer.unwrap(
   Config.String('NODE_ENV').pipe(
     Config.withDefault('development'),
     Effect.map((env) =>
-      env === 'development' ? PrettyLogger.PrettyLoggerLayer : PrettyLogger.JsonLoggerLayer,
+      env === 'development' ? PrettyLogger.PrettyLoggerLayer : Logger.layer([Logger.consoleJson]),
     ),
   ),
 );

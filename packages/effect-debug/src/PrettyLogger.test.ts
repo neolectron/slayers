@@ -1,7 +1,6 @@
 import { Config, ConfigProvider, Effect, Layer, Logger, References } from 'effect';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  JsonLoggerLayer,
   LogLevelLayer,
   makePrettyLoggerLayer,
   PrettyLoggerLayer,
@@ -102,27 +101,6 @@ describe('the logger layers ignore NODE_ENV', () => {
       `\n◆ Greeter.greet  ✓ <duration>\n└─ ● INFO  hello`,
     ]);
   });
-
-  it('writes JSON lines when NODE_ENV=development, keeping an installed exporter', async () => {
-    const exported: string[] = [];
-    const exporter = Logger.make(({ message }) => {
-      exported.push(String(message));
-    });
-    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const layer = JsonLoggerLayer.pipe(
-      Layer.provideMerge(Logger.layer([Logger.defaultLogger, Logger.tracerLogger, exporter])),
-      withConfig({ NODE_ENV: 'development' }),
-    );
-
-    await Effect.runPromise(Effect.logInfo('exporter regression').pipe(Effect.provide(layer)));
-
-    expect(exported).toEqual(['exporter regression']);
-    expect(consoleLog).toHaveBeenCalledOnce();
-    expect(JSON.parse(String(consoleLog.mock.calls[0]?.[0]))).toMatchObject({
-      message: 'exporter regression',
-      level: 'INFO',
-    });
-  });
 });
 
 describe('LogLevelLayer', () => {
@@ -149,7 +127,9 @@ describe('choosing a logger from NODE_ENV, as the README shows', () => {
   const LoggerLayer = Layer.unwrap(
     Config.String('NODE_ENV').pipe(
       Config.withDefault('development'),
-      Effect.map((env) => (env === 'development' ? PrettyLoggerLayer : JsonLoggerLayer)),
+      Effect.map((env) =>
+        env === 'development' ? PrettyLoggerLayer : Logger.layer([Logger.consoleJson]),
+      ),
     ),
   );
   const run = (config: Record<string, string>) => {
