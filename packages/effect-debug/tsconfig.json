@@ -3,33 +3,43 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
+    "exactOptionalPropertyTypes": true,
     "plugins": [
       {
         "name": "@effect/language-service",
+        "allowedExperimentalApis": ["effect/ui"],
         "allowedUnstableApis": [
+          "effect/persistence/KeyValueStore",
+          "@effect/platform-node/NodeHttpServer#layer",
+          "@effect/platform-node/NodeServices#layer",
+          "effect/FileSystem#FileSystem",
+          "effect/Path#Path",
+          "effect/http-api/HttpApi#HttpApi",
+          "effect/http-api/HttpApi#make",
+          "effect/http-api/HttpApi#reflect",
           "effect/http-api/HttpApiEndpoint#get",
           "effect/http-api/HttpApiEndpoint#post",
           "effect/http-api/HttpApiGroup#Constraint",
           "effect/http-api/HttpApiGroup#make",
-          "effect/http-api/HttpApi#HttpApi",
-          "effect/http-api/HttpApi#make",
-          "effect/http-api/HttpApi#reflect",
-          "effect/http/FindMyWay#make",
           "effect/http/FindMyWay#PathInput",
+          "effect/http/FindMyWay#make",
           "effect/http/HttpMiddleware#logger",
-          "effect/http/HttpRouter#add",
           "effect/http/HttpRouter#HttpRouter",
+          "effect/http/HttpRouter#add",
+          "effect/http/HttpRouter#serve",
           "effect/http/HttpRouter#toWebHandler",
+          "effect/http/HttpServer#HttpServer",
           "effect/http/HttpServerError#causeResponseStripped",
           "effect/http/HttpServerError#exitResponse",
-          "effect/http/HttpServerRequest#fromWeb",
           "effect/http/HttpServerRequest#HttpServerRequest",
+          "effect/http/HttpServerRequest#fromWeb",
+          "effect/http/HttpServerResponse#HttpServerResponse",
           "effect/http/HttpServerResponse#empty",
           "effect/http/HttpServerResponse#html",
-          "effect/http/HttpServerResponse#HttpServerResponse",
           "effect/http/HttpServerResponse#jsonUnsafe",
           "effect/http/HttpServerResponse#setHeaders",
-          "effect/http/HttpServerResponse#text"
+          "effect/http/HttpServerResponse#text",
+          "effect/http/HttpServerResponse#uint8Array"
         ]
       }
     ]

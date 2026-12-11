@@ -10,6 +10,7 @@ catalog:
   '@effect/platform-node': 4.2.1
   '@effect/platform-node-shared': 4.2.1
   '@effect/vitest': 4.2.1
+  '@types/node': ^26.6.11
   '@electric-sql/pglite': ^0.5.16
   kysely: 0.29.4
   vitest: 5.0.5

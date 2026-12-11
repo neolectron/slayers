@@ -5,15 +5,16 @@
 Small, focused packages for [Effect](https://effect.website) 4. Each one is a service or a layer
 you drop into your program. They were extracted from production apps.
 
-| Package                                            | What you get                                                                           |
-| -------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, and quiet HTTP error logging. |
-| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions. |
-| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.         |
+| Package                                                      | What you get                                                                           |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| [`@slayers/effect-debug`](packages/effect-debug)             | Span trees in your terminal, a live telemetry dashboard, and quiet HTTP error logging. |
+| [`@slayers/effect-debug-graph`](packages/effect-debug-graph) | A dev-time CLI that maps your services, use cases and calls for the dashboard.         |
+| [`@slayers/effect-kysely`](packages/effect-kysely)           | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions. |
+| [`@slayers/policy`](packages/policy)                         | Authorization: actors, named and traced policies, and per-request enforcement.         |
 
 ## See it
 
-`pnpm demo` starts [one server that uses all three](examples/demo/src/main.ts): Kysely on an
+`pnpm demo` starts [one server that uses the three libraries](examples/demo/src/main.ts): Kysely on an
 in-memory Postgres, a policy for who can read an order, and the debug layers.
 
 ```sh
@@ -26,9 +27,15 @@ curl localhost:3000/boom                          # 500: logged once, with its c
 
 ![Pretty span trees in the terminal](docs/pretty-logger.png)
 
-**In the browser**, at [localhost:3000/\_debug/telemetry](http://localhost:3000/_debug/telemetry):
+**In the browser**, at [localhost:3000/\_debug/telemetry](http://localhost:3000/_debug/telemetry),
+each request replays over the service graph: the spans light up in their lanes as the replay
+reaches them, a dot travels each call, and the waterfall follows along.
 
 ![The live telemetry dashboard](docs/live-telemetry.png)
+
+The demo draws its graph from a map of its code that `pnpm demo` generates first with
+[`@slayers/effect-debug-graph`](packages/effect-debug-graph). Without one, the dashboard builds the
+graph from the span names it sees.
 
 ## effect-debug
 
@@ -45,7 +52,9 @@ const Server = HttpRouter.serve(Layer.mergeAll(Routes, LiveTelemetry.LiveTelemet
 );
 ```
 
-The trees and the dashboard only run when `NODE_ENV=development` (the default). Everything is
+The trees and the dashboard only run when `NODE_ENV=development` (the default). The dashboard is
+an `effect/ui` app that the server hands to the browser as plain modules, `effect` included,
+from your own `node_modules`: no build step, no CDN, no dependency but `effect`. Everything is
 configured with `Config`: see [the package README](packages/effect-debug/README.md).
 
 ## effect-kysely

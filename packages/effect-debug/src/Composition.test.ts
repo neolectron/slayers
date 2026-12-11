@@ -1,3 +1,4 @@
+import { NodeServices } from '@effect/platform-node';
 import { ConfigProvider, Effect, Layer } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
 import { describe, expect, it } from 'vitest';
@@ -62,14 +63,14 @@ const runDashboardAndApp = async (config: Record<string, string>) => {
   const live = LiveTelemetryLayer.pipe(Layer.provide(Config));
   const app = HttpRouter.toWebHandler(
     Layer.mergeAll(
-      LiveTelemetryHttpLayer.pipe(Layer.provide(Config)),
+      LiveTelemetryHttpLayer.pipe(Layer.provide([Config, NodeServices.layer])),
       HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
     ).pipe(Layer.provideMerge(live), Layer.provideMerge(pretty)),
     { disableLogger: true },
   );
   try {
     await app.handler(new Request('http://localhost/_debug/telemetry'));
-    await app.handler(new Request('http://localhost/_debug/telemetry.json'));
+    await app.handler(new Request('http://localhost/_debug/telemetry/api/snapshot.json'));
     await app.handler(new Request('http://localhost/hello'));
   } finally {
     await app.dispose();
@@ -89,7 +90,7 @@ describe('the dashboard', () => {
       await runDashboardAndApp({ NODE_ENV: 'development', EFFECT_SPAN_LOG_DASHBOARD: 'true' }),
     ).toEqual([
       '\n◆ ← GET /_debug/telemetry  ✓ <duration>',
-      '\n◆ ← GET /_debug/telemetry.json  ✓ <duration>',
+      '\n◆ ← GET /_debug/telemetry/api/snapshot.json  ✓ <duration>',
       '\n◆ ← GET /hello  ✓ <duration>',
     ]);
   });

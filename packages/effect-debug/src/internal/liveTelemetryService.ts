@@ -1,0 +1,75 @@
+import { Context } from 'effect';
+
+export interface LiveTelemetryLog {
+  readonly id: string;
+  readonly timestamp: number;
+  readonly level: string;
+  readonly message: string;
+  readonly cause?: string;
+  readonly annotations: Readonly<Record<string, string>>;
+}
+
+export interface LiveTelemetryEvent {
+  readonly id: string;
+  readonly timestamp: number;
+  readonly name: string;
+  readonly attributes: Readonly<Record<string, string | number | boolean>>;
+}
+
+export interface LiveTelemetrySpan {
+  readonly phase: 'start' | 'end';
+  readonly name: string;
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly parentSpanId?: string;
+  readonly kind: string;
+  readonly attributes: Readonly<Record<string, string | number | boolean>>;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+  readonly durationMs?: number;
+  readonly status?: 'success' | 'failure';
+  readonly logs: ReadonlyArray<LiveTelemetryLog>;
+  readonly events: ReadonlyArray<LiveTelemetryEvent>;
+}
+
+export interface LiveTelemetryTrace {
+  readonly traceId: string;
+  readonly rootSpanId: string;
+  readonly name: string;
+  readonly status: 'running' | 'success' | 'failure';
+  readonly startedAt: number;
+  readonly endedAt: number;
+  readonly durationMs: number;
+  readonly spans: ReadonlyArray<LiveTelemetrySpan>;
+}
+
+/** Every span name seen since the layer started: the runtime service graph's nodes. */
+export interface LiveTelemetryOperation {
+  readonly name: string;
+  readonly kind: string;
+  readonly calls: number;
+  readonly failures: number;
+  readonly totalDurationMs: number;
+  readonly lastSeenAt: number;
+}
+
+/** A span named `from` that started a child span named `to`: the runtime service graph's edges. */
+export interface LiveTelemetryCall {
+  readonly from: string;
+  readonly to: string;
+  readonly calls: number;
+}
+
+export interface LiveTelemetrySnapshot {
+  readonly generatedAt: string;
+  readonly activeTraces: ReadonlyArray<LiveTelemetryTrace>;
+  readonly completedTraces: ReadonlyArray<LiveTelemetryTrace>;
+  readonly operations: ReadonlyArray<LiveTelemetryOperation>;
+  readonly calls: ReadonlyArray<LiveTelemetryCall>;
+}
+
+/** Reads what the live telemetry layer retained: running traces and recently completed ones. */
+export class LiveTelemetry extends Context.Service<
+  LiveTelemetry,
+  { readonly snapshot: () => LiveTelemetrySnapshot }
+>()('@slayers/effect-debug/LiveTelemetry') {}

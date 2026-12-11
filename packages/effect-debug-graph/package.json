@@ -1,0 +1,62 @@
+{
+  "name": "@slayers/effect-debug-graph",
+  "version": "0.1.0",
+  "description": "Statically map an Effect project's services, methods, use cases and call edges to a JSON architecture graph for the @slayers/effect-debug dashboard.",
+  "author": "neolectron",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neolectron/slayers.git",
+    "directory": "packages/effect-debug-graph"
+  },
+  "bin": {
+    "slayers-effect-graph": "./src/cli.ts"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "bin": {
+      "slayers-effect-graph": "./dist/cli.js"
+    },
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "vitest run --dir src",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "dependencies": {
+    "typescript": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@types/node": "catalog:",
+    "effect": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

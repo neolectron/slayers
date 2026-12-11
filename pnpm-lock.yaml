@@ -21,6 +21,9 @@ catalogs:
     '@electric-sql/pglite':
       specifier: ^0.5.16
       version: 0.5.17
+    '@types/node':
+      specifier: ^26.6.11
+      version: 26.6.11
     effect:
       specifier: 4.2.1
       version: 4.2.1
@@ -120,6 +123,28 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11))
+
+  packages/effect-debug-graph:
+    dependencies:
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+    devDependencies:
+      '@effect/language-service':
+        specifier: 'catalog:'
+        version: 0.87.5
+      '@effect/tsgo':
+        specifier: 'catalog:'
+        version: 0.76.2
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
       vitest:
         specifier: 'catalog:'
         version: 5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11))
@@ -1512,7 +1537,6 @@ snapshots:
   '@types/node@26.6.11':
     dependencies:
       undici-types: 8.9.0
-    optional: true
 
   '@types/ws@8.18.2':
     dependencies:
@@ -1805,8 +1829,7 @@ snapshots:
 
   undici-types@7.24.6: {}
 
-  undici-types@8.9.0:
-    optional: true
+  undici-types@8.9.0: {}
 
   undici@8.14.1: {}
 

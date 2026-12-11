@@ -1,3 +1,4 @@
+import { NodeServices } from '@effect/platform-node';
 import { ConfigProvider, Effect, Layer } from 'effect';
 import { HttpServerResponse } from 'effect/http';
 import { HttpRouter } from 'effect/http';
@@ -9,7 +10,7 @@ const DevelopmentConfig = ConfigProvider.layer(
 );
 const TestLiveTelemetryLayer = LiveTelemetryLayer.pipe(Layer.provide(DevelopmentConfig));
 const TestLiveTelemetryHttpLayer = LiveTelemetryHttpLayer.pipe(
-  Layer.provide(DevelopmentConfig),
+  Layer.provide([DevelopmentConfig, NodeServices.layer]),
   Layer.provideMerge(TestLiveTelemetryLayer),
 );
 const server = HttpRouter.toWebHandler(TestLiveTelemetryHttpLayer, { disableLogger: true });
@@ -26,7 +27,9 @@ describe('LiveTelemetryHttpLayer', () => {
   });
 
   it('exposes a read-only machine-readable runtime snapshot', async () => {
-    const response = await server.handler(new Request('http://localhost/_debug/telemetry.json'));
+    const response = await server.handler(
+      new Request('http://localhost/_debug/telemetry/api/snapshot.json'),
+    );
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -81,7 +84,7 @@ describe('LiveTelemetryHttpLayer', () => {
     try {
       expect((await app.handler(new Request('http://localhost/orders/42'))).status).toBe(200);
       const snapshot = await (
-        await app.handler(new Request('http://localhost/_debug/telemetry.json'))
+        await app.handler(new Request('http://localhost/_debug/telemetry/api/snapshot.json'))
       ).json();
 
       expect(snapshot.activeTraces).toEqual([]);
@@ -94,6 +97,11 @@ describe('LiveTelemetryHttpLayer', () => {
       expect(trace.spans).toContainEqual(
         expect.objectContaining({ name: 'Orders.load', parentSpanId: root.spanId }),
       );
+      expect(snapshot.operations).toEqual([
+        expect.objectContaining({ name: 'Orders.load', kind: 'internal', calls: 1, failures: 0 }),
+        expect.objectContaining({ name: 'GET /orders/:id', kind: 'server', calls: 1 }),
+      ]);
+      expect(snapshot.calls).toEqual([{ from: 'GET /orders/:id', to: 'Orders.load', calls: 1 }]);
     } finally {
       await app.dispose();
     }

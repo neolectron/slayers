@@ -43,7 +43,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/dashboard/client/styles.css dist/dashboard/client/",
     "test": "vitest run",
     "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
   },
