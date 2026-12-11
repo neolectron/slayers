@@ -3,7 +3,12 @@ import { ConfigProvider, Effect, Layer } from 'effect';
 import { HttpServerResponse } from 'effect/http';
 import { HttpRouter } from 'effect/http';
 import { afterAll, describe, expect, it } from 'vitest';
-import { LiveTelemetry, LiveTelemetryHttpLayer, LiveTelemetryLayer } from './LiveTelemetry.ts';
+import {
+  LiveTelemetry,
+  LiveTelemetryHttpLayer,
+  LiveTelemetryLayer,
+  makeLiveTelemetryHttpLayer,
+} from './LiveTelemetry.ts';
 
 // NODE_ENV=production proves the layers do what they say whatever the environment.
 const TestConfig = ConfigProvider.layer(
@@ -25,6 +30,39 @@ describe('LiveTelemetryHttpLayer', () => {
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('text/html');
     expect(await response.text()).toContain('Effect live telemetry');
+  });
+
+  it('mounts at a custom path: the page, every module it loads, and its data move with it', async () => {
+    const custom = HttpRouter.toWebHandler(
+      makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' }).pipe(
+        Layer.provide([TestConfig, NodeServices.layer]),
+        Layer.provideMerge(TestLiveTelemetryLayer),
+      ),
+      { disableLogger: true },
+    );
+    try {
+      const get = (path: string) => custom.handler(new Request(`http://localhost${path}`));
+      const page = await (await get('/admin/telemetry')).text();
+      expect(page).toContain('<base href="/admin/telemetry/" />');
+      // Every URL the page loads (preloads, import map, app, styles) is under the new path.
+      const urls = [
+        // `data:,` is the inline empty favicon, not a request.
+        ...page.matchAll(/(?:href|src)="(?!data:)([^"]+)"/g),
+        ...Object.values(
+          JSON.parse(/<script type="importmap">(.*?)<\/script>/s.exec(page)?.[1] ?? '{}').imports,
+        ).map((url) => [, url]),
+      ].map(([, url]) => new URL(String(url), 'http://localhost/admin/telemetry/').pathname);
+      expect(urls.length).toBeGreaterThan(10);
+      expect(urls.filter((url) => !url.startsWith('/admin/telemetry/'))).toEqual([]);
+      const statuses = await Promise.all(
+        [...new Set(urls)].slice(0, 30).map(async (url) => (await get(url)).status),
+      );
+      expect(new Set(statuses)).toEqual(new Set([200]));
+      expect((await get('/admin/telemetry/api/snapshot.json')).status).toBe(200);
+      expect((await get('/_debug/telemetry')).status).toBe(404);
+    } finally {
+      await custom.dispose();
+    }
   });
 
   it('exposes a read-only machine-readable runtime snapshot', async () => {

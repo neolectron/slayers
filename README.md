@@ -51,6 +51,7 @@ For the HTTP server, the dashboard's routes (they read that data) and a quieter 
 
 ```ts
 const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer); // /_debug/telemetry
+// or elsewhere: LiveTelemetry.makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })
 
 const HttpLive = HttpRouter.serve(Routes, {
   disableLogger: true, // Effect's default logs one line per request

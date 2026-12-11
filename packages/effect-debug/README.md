@@ -74,6 +74,7 @@ runtime service graph). `LiveTelemetryHttpLayer` serves the dashboard at `/_debu
 ```ts
 // The HTTP server gets the routes,
 const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer);
+// or at another URL: LiveTelemetry.makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })
 // and the whole program the data they read.
 Layer.launch(HttpRouter.serve(Routes)).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
 ```
