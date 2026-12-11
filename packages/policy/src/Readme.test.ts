@@ -1,7 +1,7 @@
 // The READMEs' examples, so the documented code stays true. The READMEs leave the helpers of the
 // "Your code" section undefined: they stand for your own database calls.
 import { assert, describe, it } from '@effect/vitest';
-import { Context, Data, Effect, Layer, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
 import * as Policy from './Policy.ts';
 
 // --- Your code: where roles and orders are stored -----------------------------------------------
@@ -49,17 +49,14 @@ const AgentActor = Schema.Struct({
 const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 
-/** The user an actor is or acts for; a system process acts for nobody. */
-const userIdOf = (actor: typeof Actor.Type) => {
-  switch (actor.actorType) {
-    case 'user':
-      return actor.id;
-    case 'agent':
-      return actor.onBehalfOf.id;
-    case 'system':
-      return undefined;
-  }
-};
+/** The user each kind of actor is or acts for. */
+const userIdOf = Match.type<typeof Actor.Type>().pipe(
+  Match.discriminatorsExhaustive('actorType')({
+    user: (user) => user.id,
+    agent: (agent) => agent.onBehalfOf.id,
+    system: () => undefined, // a system process acts for no user
+  }),
+);
 
 const Access = Policy.make({
   actor: Actor,
@@ -144,6 +141,16 @@ const orForbidden = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.catchIf(effect, Schema.is(Policy.Forbidden), () => Effect.succeed('forbidden' as const));
 
 describe('README policies', () => {
+  it('groups userId by actor type, and a missing type is a type error', () => {
+    void Match.type<typeof Actor.Type>().pipe(
+      // @ts-expect-error `system` has no handler
+      Match.discriminatorsExhaustive('actorType')({
+        user: (user) => user.id,
+        agent: (agent) => agent.onBehalfOf.id,
+      }),
+    );
+  });
+
   it.effect('currentActor: hasRole and userId, typed from make', () =>
     Effect.gen(function* () {
       // @ts-expect-error 'owner' is not a role of this application

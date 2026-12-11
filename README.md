@@ -156,7 +156,7 @@ which kind each one is:
 
 ```ts
 // access.ts
-import { Schema } from 'effect';
+import { Match, Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
 const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
@@ -169,19 +169,22 @@ const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 ```
 
-**2. Your app's `Access`.** Give `Policy.make` the actor schema, the user each actor is or acts
-for, and where its roles come from (`listRolesOf` stands for your own query):
+**2. Your app's `Access`.** Give `Policy.make` the actor schema, the user each kind of actor is or
+acts for, and where its roles come from (`listRolesOf` stands for your own query).
+`Match.discriminatorsExhaustive` is Effect's: a type error if an actor type has no handler.
 
 ```ts
 export const Access = Policy.make({
   actor: Actor,
   key: 'app/Access',
-  userId: (actor) =>
-    actor.actorType === 'user'
-      ? actor.id
-      : actor.actorType === 'agent'
-        ? actor.onBehalfOf.id
-        : undefined, // a system process acts for no user
+  // The user each kind of actor is or acts for: one handler per `actorType`.
+  userId: Match.type<typeof Actor.Type>().pipe(
+    Match.discriminatorsExhaustive('actorType')({
+      user: (user) => user.id,
+      agent: (agent) => agent.onBehalfOf.id,
+      system: () => undefined, // a system process acts for no user
+    }),
+  ),
   roles: (actor) => listRolesOf(actor),
 });
 ```

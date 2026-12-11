@@ -14,13 +14,14 @@ nothing authorized. Its only (peer) dependency is `effect`.
 
 Any shape works. A union with a field of your own that says which kind of actor it is
 (`actorType` here) reads best: a plain `if` or `switch` on it narrows to that kind, with its
-fields. Then tell `make` two things about an actor: which user
+fields, and `Match.discriminatorsExhaustive('actorType')` groups code by actor type, with a type
+error for a forgotten one. Then tell `make` two things about an actor: which user
 it is or acts for (`userId`), and its roles (`roles`, a plain function or an effect that loads
 them). `listRolesOf` stands for your own query, here an `Effect<ReadonlyArray<'admin' | 'sdr'>>`.
 
 ```ts
 // access.ts
-import { Schema } from 'effect';
+import { Match, Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
 const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
@@ -32,17 +33,14 @@ const AgentActor = Schema.Struct({
 const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 
-/** The user an actor is or acts for; a system process acts for nobody. */
-const userIdOf = (actor: typeof Actor.Type) => {
-  switch (actor.actorType) {
-    case 'user':
-      return actor.id;
-    case 'agent':
-      return actor.onBehalfOf.id;
-    case 'system':
-      return undefined;
-  }
-};
+/** The user each kind of actor is or acts for. */
+const userIdOf = Match.type<typeof Actor.Type>().pipe(
+  Match.discriminatorsExhaustive('actorType')({
+    user: (user) => user.id,
+    agent: (agent) => agent.onBehalfOf.id,
+    system: () => undefined, // a system process acts for no user
+  }),
+);
 
 export const Access = Policy.make({
   actor: Actor,
