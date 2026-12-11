@@ -154,39 +154,50 @@ can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 ```ts
 import * as Policy from '@slayers/policy';
 
-const Auth = Policy.make({ actor: Schema.Union([User, Anonymous]), key: 'app/Auth' });
+const Auth = Policy.make({ actor: Actor, key: 'app/Auth' }); // Actor: your Schema of users, agents…
 
-/** Who owns order `id`: its `owner` column, or `undefined` when there is no such order. */
-const ownerOf = (id: number) =>
-  Database.use((db) =>
-    db
-      .selectFrom('orders')
-      .select('owner')
-      .where('id', '=', id)
-      .$call(db.executeTakeFirstOrUndefined),
-  ).pipe(Effect.map((row) => row?.owner)); // Effect<string | undefined, SqlError, Database>
-
-const OrderPolicy = {
-  /** A role check: a predicate over the actor. */
-  signedIn: Auth.policy('order:list', Schema.is(User)),
-  /** An ownership check: it reads the database, so it is an effect. */
-  read: (id: number) =>
-    Auth.policyEffect('order:read', (actor) =>
-      Match.value(actor).pipe(
-        // A user may read the order when they own it.
-        Match.tag('User', (user) => ownerOf(id).pipe(Effect.map((owner) => owner === user.id))),
-        // Anyone else (Anonymous) may not.
-        Match.orElse(() => Effect.succeed(false)),
+export const OrderPolicy = {
+  /** Any order: a role check, a predicate over the actor. */
+  read: Auth.policy('order:read', hasRole('admin')),
+  /** One's own order: it needs the order's owner, so it is an effect. */
+  readOwn: (orderId: string) =>
+    Auth.policyEffect('order:read-own', (actor) =>
+      Orders.use((orders) => orders.ownerOf(orderId)).pipe(
+        Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
+  list: Auth.policy('order:list', hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', hasRole('sdr')),
+  /** An admin, in person: not an assistant acting for one. */
+  refund: Auth.policy('order:refund', (actor) => Schema.is(User)(actor) && hasRole('admin')(actor)),
 };
 
-const getOrder = Effect.fn('Orders.get')(function* (id: number) {
-  // Someone else's order answers exactly like a missing one, so order ids don't leak.
-  yield* OrderPolicy.read(id).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
-  return yield* findOrder(id);
-}, Policy.withPolicy(OrderPolicy.signedIn));
+const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
+  // Any order with `order:read`, or one's own with `order:read-own`.
+  yield* Policy.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+    // Someone else's order answers like a missing one, so order ids don't leak.
+    Policy.denyAs(() => new OrderNotFound({ orderId })),
+  );
+  return yield* Orders.use((orders) => orders.find(orderId));
+});
+
+const listOrders = Effect.fn('Orders.list')(function* () {
+  // A policy can return a value: here, which orders the actor may see.
+  const scope = yield* Policy.any(
+    OrderPolicy.list.pipe(Effect.as('all' as const)),
+    OrderPolicy.listOwn.pipe(Effect.as('own' as const)),
+  );
+  const actor = yield* Auth.currentActor;
+  return yield* Orders.use((orders) =>
+    orders.list(scope === 'all' ? undefined : userOf(actor)?.id),
+  );
+});
 ```
+
+`Orders` is your repository, and `hasRole` and `userOf` small helpers over your actor type
+([full example](packages/policy/README.md#2-define-policies)). A policy is a named check: a
+predicate over the actor, or an effect when it needs data. `Policy.any` tries alternatives in
+order, so `read` and `read-own` stay two permissions you grant separately.
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and
