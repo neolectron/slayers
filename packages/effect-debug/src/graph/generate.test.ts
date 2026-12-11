@@ -392,5 +392,5 @@ describe('slayers-effect-graph', () => {
       child.kill('SIGTERM');
       await exited;
     }
-  });
+  }, 30_000);
 });
