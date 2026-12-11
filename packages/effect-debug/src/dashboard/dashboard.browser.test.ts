@@ -106,15 +106,26 @@ const launchChrome = async () => {
     }
     return response.result.result.value as A;
   };
+  const pageState = () =>
+    evaluate<string>(
+      `JSON.stringify({ traces: [...document.querySelectorAll('[data-trace-id] .mono')].map((e) => e.textContent), mode: document.querySelector('[data-replay-mode]')?.dataset.replayMode, title: document.querySelector('[data-trace-title]')?.textContent, spans: [...document.querySelectorAll('[data-span-id]')].map((e) => e.textContent?.slice(0, 40)) })`,
+    ).catch((error: unknown) => String(error));
   const waitFor = async (expression: string, timeout = 5000) => {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       if (await evaluate<boolean>(`!!(${expression})`).catch(() => false)) return true;
       await sleep(40);
     }
-    throw new Error(`Timed out waiting for ${expression}`);
+    const state = await pageState();
+    throw new Error(`Timed out waiting for ${expression}\npage: ${state}`);
   };
-  const center = (selector: string) =>
+  const center = async (selector: string) => {
+    if (!(await evaluate<boolean>(`!!document.querySelector(${JSON.stringify(selector)})`))) {
+      throw new Error(`No element ${selector}\npage: ${await pageState()}`);
+    }
+    return centerOf(selector);
+  };
+  const centerOf = (selector: string) =>
     evaluate<{ x: number; y: number }>(
       `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 } })()`,
     );
@@ -265,7 +276,7 @@ const startServer = async () => {
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(Routes, { disableLogger: true }).pipe(
       Layer.provide(LiveTelemetryLayer),
-      Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0 })),
+      Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
       Layer.provide(Production),
     ),
   );
@@ -275,7 +286,7 @@ const startServer = async () => {
     }),
   );
   if (!('port' in address)) throw new Error('Expected an internet address');
-  return { url: `http://localhost:${address.port}`, dispose: () => runtime.dispose() };
+  return { url: `http://127.0.0.1:${address.port}`, dispose: () => runtime.dispose() };
 };
 
 describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
@@ -459,8 +470,23 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     expect(await chrome.evaluate(`localStorage.getItem('slayers-effect-debug:hidden')`)).toBe(null);
 
     // A lane dragged by its handle with the mouse lands where it is dropped, and stays there.
-    const handle = await chrome.center('[data-lane-handle="http"]');
-    const target = await chrome.center('[data-lane-group="authorization"] .lane-header');
+    // Restoring the node above re-lays the graph out with an animation: measure once it settles,
+    // or a slow machine drops the lane where its target used to be.
+    const settledCenters = async () => {
+      let previous = '';
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const centers = await Promise.all([
+          chrome.center('[data-lane-handle="http"]'),
+          chrome.center('[data-lane-group="authorization"] .lane-header'),
+        ]);
+        const key = JSON.stringify(centers);
+        if (key === previous) return centers;
+        previous = key;
+        await sleep(150);
+      }
+      throw new Error('The lanes never stopped moving');
+    };
+    const [handle, target] = await settledCenters();
     await chrome.mouse('mouseMoved', handle.x, handle.y, 0);
     await chrome.mouse('mousePressed', handle.x, handle.y);
     for (let step = 1; step <= 8; step++) {
@@ -515,7 +541,7 @@ const Main = Layer.effectDiscard(
 HttpRouter.serve(Routes).pipe(
   Layer.merge(Main),
   Layer.provide(LiveTelemetry.LiveTelemetryLayer),
-  Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0 })),
+  Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
   Layer.launch,
   NodeRuntime.runMain,
 );
@@ -556,7 +582,7 @@ describe('the packed package', () => {
       child?.stdout?.on('data', (chunk: Buffer) => {
         output += chunk.toString();
         const port = /PORT=(\d+)/.exec(output)?.[1];
-        if (port !== undefined) resolve(`http://localhost:${port}`);
+        if (port !== undefined) resolve(`http://127.0.0.1:${port}`);
       });
       child?.on('exit', (code) => reject(new Error(`The consumer server exited with ${code}`)));
     });
