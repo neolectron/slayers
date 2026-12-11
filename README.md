@@ -63,11 +63,16 @@ For quieter HTTP logs, replace Effect's one line per request with one log per 5x
 metrics:
 
 ```diff
+-import { DebugLayer, LiveTelemetry } from '@slayers/effect-debug';
++import { DebugLayer, HttpLogger, LiveTelemetry } from '@slayers/effect-debug';
+
 -const HttpLive = HttpRouter.serve(Routes).pipe(
 +const HttpLive = HttpRouter.serve(Routes, {
 +  disableLogger: true,
 +  middleware: HttpLogger.httpErrorLogger,
 +}).pipe(
+   Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
+ );
 ```
 
 Each layer does what its name says whenever you provide it: none of them reads `NODE_ENV`. To get
