@@ -164,15 +164,6 @@ const Auth = Policy.make({
 type OrderScope = Data.TaggedEnum<{ All: {}; Own: { readonly owner: string } }>;
 const OrderScope = Data.taggedEnum<OrderScope>();
 
-class Orders extends Context.Service<
-  Orders,
-  {
-    readonly ownerOf: (id: string) => Effect.Effect<string | undefined>;
-    readonly find: (id: string) => Effect.Effect<Order>;
-    readonly list: (scope: OrderScope) => Effect.Effect<ReadonlyArray<Order>>;
-  }
->()('my-app/Orders') {}
-
 const OrderPolicy = {
   /** Any order: a role of the current actor. */
   read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
