@@ -155,6 +155,16 @@ import * as Policy from '@slayers/policy';
 
 const Auth = Policy.make({ actor: Schema.Union([User, Anonymous]), key: 'app/Auth' });
 
+/** Who owns order `id`: its `owner` column, or `undefined` when there is no such order. */
+const ownerOf = (id: number) =>
+  Database.use((db) =>
+    db
+      .selectFrom('orders')
+      .select('owner')
+      .where('id', '=', id)
+      .$call(db.executeTakeFirstOrUndefined),
+  ).pipe(Effect.map((row) => row?.owner)); // Effect<string | undefined, SqlError, Database>
+
 const OrderPolicy = {
   /** A role check: a predicate over the actor. */
   signedIn: Auth.policy('order:list', Schema.is(User)),
@@ -162,7 +172,9 @@ const OrderPolicy = {
   read: (id: number) =>
     Auth.policyEffect('order:read', (actor) =>
       Match.value(actor).pipe(
+        // A user may read the order when they own it.
         Match.tag('User', (user) => ownerOf(id).pipe(Effect.map((owner) => owner === user.id))),
+        // Anyone else (Anonymous) may not.
         Match.orElse(() => Effect.succeed(false)),
       ),
     ),
