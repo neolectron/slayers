@@ -128,6 +128,18 @@ How it works: the current transaction is fiber state. Each query gets an abort s
 fiber; the adapter registers that signal with the current transaction, and the database's
 executor gives such a query the transaction's connection instead of a pooled one.
 
+## Where things live
+
+What needs a specific database is a method of `db`: queries, `execute*`, `stream`,
+`transaction`, `transactionWith`, `savepoint`, `afterCommit`, `inTransaction`. What doesn't is in
+the `EffectKysely` module: `fromKysely` and `scoped` (they create a `db`), `Transaction` and
+`requireTransaction` (a marker in the requirements, which touches no database), and the types.
+
+`EffectKysely.transactional(Database)` is the one shortcut across: the last argument of an
+`Effect.fn` has no `db` in hand yet, so it takes your service and is
+`(effect) => Database.use((db) => db.transaction(effect))`. Because `Transaction` belongs to no
+database, it proves that a transaction is open, not on which database.
+
 ## Also
 
 - **Terminal operators**: `execute`, `executeTakeFirstOrUndefined`, `executeTakeFirstOrError`
