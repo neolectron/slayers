@@ -9,11 +9,26 @@
         "name": "@effect/language-service",
         "allowedExperimentalApis": ["effect/ui"],
         "allowedUnstableApis": [
-          "effect/persistence/KeyValueStore",
           "@effect/platform-node/NodeHttpServer#layer",
+          "@effect/platform-node/NodeRuntime#runMain",
           "@effect/platform-node/NodeServices#layer",
           "effect/FileSystem#FileSystem",
           "effect/Path#Path",
+          "effect/cli/CliError#UserError",
+          "effect/cli/Command#make",
+          "effect/cli/Command#run",
+          "effect/cli/Command#withDescription",
+          "effect/cli/Command#withExamples",
+          "effect/cli/Command#withHandler",
+          "effect/cli/Flag#Boolean",
+          "effect/cli/Flag#KeyValuePair",
+          "effect/cli/Flag#Literals",
+          "effect/cli/Flag#String",
+          "effect/cli/Flag#atLeast",
+          "effect/cli/Flag#optional",
+          "effect/cli/Flag#withAlias",
+          "effect/cli/Flag#withDefault",
+          "effect/cli/Flag#withDescription",
           "effect/http-api/HttpApi#HttpApi",
           "effect/http-api/HttpApi#make",
           "effect/http-api/HttpApi#reflect",
@@ -39,10 +54,12 @@
           "effect/http/HttpServerResponse#jsonUnsafe",
           "effect/http/HttpServerResponse#setHeaders",
           "effect/http/HttpServerResponse#text",
-          "effect/http/HttpServerResponse#uint8Array"
+          "effect/http/HttpServerResponse#uint8Array",
+          "effect/persistence/KeyValueStore"
         ]
       }
-    ]
+    ],
+    "types": ["node"]
   },
   "include": ["src/**/*.ts", "examples/**/*.ts"]
 }

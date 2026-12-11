@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,8 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ArchitectureGraph } from './ArchitectureGraph.ts';
 import { createGenerator, generate } from './generate.ts';
 
-const packageRoot = path.resolve(fileURLToPath(import.meta.url), '../..');
-const fixture = path.join(packageRoot, 'test/fixture');
+const packageRoot = path.resolve(fileURLToPath(import.meta.url), '../../..');
+const fixture = path.join(packageRoot, 'test/graph-fixture');
 const project = path.join(fixture, 'tsconfig.json');
 
 describe('generate', () => {
@@ -278,27 +278,119 @@ describe('createGenerator', () => {
   });
 });
 
-describe('cli', () => {
+describe('slayers-effect-graph', () => {
+  const bin = path.join(packageRoot, 'src/graph/bin.ts');
+  const cli = (args: ReadonlyArray<string>) =>
+    spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8' });
+  let directory: string;
+  beforeAll(() => {
+    directory = mkdtempSync(path.join(tmpdir(), 'slayers-effect-graph-'));
+  });
+  afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
   it('writes the graph to --out', () => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'effect-debug-graph-cli-'));
+    const out = path.join(directory, 'nested/graph.json');
+    const result = cli(['--project', project, '--out', out]);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/3 services, \d+ methods, 3 use cases/);
+    const written = JSON.parse(readFileSync(out, 'utf8')) as ArchitectureGraph;
+    expect(written.useCases.map((useCase) => useCase.spanName)).toEqual([
+      'Checkout.cancel',
+      'Checkout.run',
+      'Checkout.runAudit',
+    ]);
+  });
+
+  it('prints to standard output, in the chosen format, with repeated key=value flags', () => {
+    const mermaid = cli(['-p', project, '-f', 'mermaid']);
+    expect(mermaid.status).toBe(0);
+    expect(mermaid.stdout).toMatch(/^classDiagram/);
+
+    const json = cli([
+      '-p',
+      project,
+      '-g',
+      '.usecases.ts=workflow',
+      '-g',
+      '.http.ts=web',
+      '-k',
+      'Service=thing',
+    ]);
+    const graph = JSON.parse(json.stdout) as ArchitectureGraph;
+    expect(new Set(graph.programs.map((program) => program.group))).toEqual(
+      new Set(['thing', 'repository', 'workflow', 'web']),
+    );
+    expect(new Set(graph.services.map((service) => service.kind))).toEqual(
+      new Set(['repository', 'thing']),
+    );
+  });
+
+  it('explains itself with --help and refuses bad input with exit code 1', () => {
+    const help = cli(['--help']);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('--watch, -w');
+    expect(help.stdout).toContain('EFFECT_DEBUG_SERVICE_GRAPH');
+
+    const watchWithoutOut = cli(['-p', project, '--watch']);
+    expect(watchWithoutOut.status).toBe(1);
+    expect(watchWithoutOut.stderr).toContain('--watch requires --out');
+
+    const missing = cli(['-p', path.join(directory, 'nope.json')]);
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain('No such tsconfig');
+
+    const format = cli(['-p', project, '-f', 'xml']);
+    expect(format.status).not.toBe(0);
+    expect(format.stderr).toContain('Invalid value for flag --format');
+  });
+
+  it('--watch rewrites the file on changes, survives a broken file, and stops on SIGTERM', async () => {
+    const watched = path.join(directory, 'watched');
+    cpSync(path.join(fixture, 'src'), path.join(watched, 'src'), { recursive: true });
+    writeFileSync(
+      path.join(watched, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { noEmit: true }, include: ['src/**/*.ts'] }),
+    );
+    const out = path.join(watched, 'graph.json');
+    const child = spawn(process.execPath, [
+      bin,
+      '-p',
+      path.join(watched, 'tsconfig.json'),
+      '-o',
+      out,
+      '-w',
+    ]);
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const runs = () => stderr.split('\n').filter((line) => line.includes('services')).length;
+    const waitForRun = async (count: number) => {
+      for (let attempt = 0; attempt < 100 && runs() < count; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(runs()).toBe(count);
+      return (JSON.parse(readFileSync(out, 'utf8')) as ArchitectureGraph).services.map(
+        (service) => service.name,
+      );
+    };
     try {
-      const out = path.join(directory, 'graph.json');
-      execFileSync(process.execPath, [
-        path.join(packageRoot, 'src/cli.ts'),
-        '--project',
-        project,
-        '--out',
-        out,
-      ]);
-      const written = JSON.parse(readFileSync(out, 'utf8')) as ArchitectureGraph;
-      expect(written.stats.services).toBe(3);
-      expect(written.useCases.map((useCase) => useCase.spanName)).toEqual([
-        'Checkout.cancel',
-        'Checkout.run',
-        'Checkout.runAudit',
-      ]);
+      expect(await waitForRun(1)).toEqual(['BillingRepository', 'BillingService', 'OrdersService']);
+      const clock = path.join(watched, 'src/billing/clock.ts');
+      writeFileSync(
+        clock,
+        "import { Context } from 'effect';\nexport class Clock extends Context.Service<Clock, {}>()('fixture/Clock') {}\n",
+      );
+      expect(await waitForRun(2)).toContain('Clock');
+      rmSync(clock);
+      expect(await waitForRun(3)).not.toContain('Clock');
+      writeFileSync(path.join(watched, 'src/billing/broken.ts'), 'export const broken = (');
+      await waitForRun(4);
+      expect(child.exitCode).toBeNull();
     } finally {
-      rmSync(directory, { recursive: true, force: true });
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exited;
     }
   });
 });

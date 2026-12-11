@@ -117,34 +117,15 @@ importers:
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(vitest@5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11)))
-      effect:
-        specifier: 'catalog:'
-        version: 4.2.1
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-      vitest:
-        specifier: 'catalog:'
-        version: 5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11))
-
-  packages/effect-debug-graph:
-    dependencies:
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-    devDependencies:
-      '@effect/language-service':
-        specifier: 'catalog:'
-        version: 0.87.5
-      '@effect/tsgo':
-        specifier: 'catalog:'
-        version: 0.76.2
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.11
       effect:
         specifier: 'catalog:'
         version: 4.2.1
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
       vitest:
         specifier: 'catalog:'
         version: 5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11))

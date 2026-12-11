@@ -5,12 +5,11 @@
 Small, focused packages for [Effect](https://effect.website) 4. Each one is a service or a layer
 you drop into your program. They were extracted from production apps.
 
-| Package                                                      | What you get                                                                           |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| [`@slayers/effect-debug`](packages/effect-debug)             | Span trees in your terminal, a live telemetry dashboard, and quiet HTTP error logging. |
-| [`@slayers/effect-debug-graph`](packages/effect-debug-graph) | A dev-time CLI that maps your services, use cases and calls for the dashboard.         |
-| [`@slayers/effect-kysely`](packages/effect-kysely)           | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions. |
-| [`@slayers/policy`](packages/policy)                         | Authorization: actors, named and traced policies, and per-request enforcement.         |
+| Package                                            | What you get                                                                                                          |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, quiet HTTP error logging, and a CLI that maps your services. |
+| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                |
+| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                        |
 
 ## See it
 
@@ -34,7 +33,7 @@ reaches them, a dot travels each call, and the waterfall follows along.
 ![The live telemetry dashboard](docs/live-telemetry.png)
 
 The demo draws its graph from a map of its code that `pnpm demo` generates first with
-[`@slayers/effect-debug-graph`](packages/effect-debug-graph). Without one, the dashboard builds the
+the `slayers-effect-graph` command of `@slayers/effect-debug`. Without one, the dashboard builds the
 graph from the span names it sees.
 
 ## effect-debug

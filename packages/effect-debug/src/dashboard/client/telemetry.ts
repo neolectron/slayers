@@ -67,7 +67,7 @@ export interface TelemetrySnapshot {
   readonly calls: ReadonlyArray<RuntimeCall>;
 }
 
-/** The part of `@slayers/effect-debug-graph`'s JSON the dashboard reads. */
+/** The part of the `slayers-effect-graph` JSON the dashboard reads. */
 export interface ArchitectureMethod {
   readonly id: string;
   readonly name: string;

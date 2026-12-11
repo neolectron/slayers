@@ -1,12 +1,15 @@
 {
   "name": "@slayers/effect-debug",
   "version": "0.1.0",
-  "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger and a live telemetry dashboard.",
+  "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger, a live telemetry dashboard, and a CLI that maps your services for it.",
   "author": "neolectron",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/neolectron/slayers.git",
     "directory": "packages/effect-debug"
+  },
+  "bin": {
+    "slayers-effect-graph": "./src/graph/bin.ts"
   },
   "files": [
     "dist",
@@ -19,9 +22,13 @@
     ".": "./src/index.ts",
     "./PrettyLogger": "./src/PrettyLogger.ts",
     "./HttpLogger": "./src/HttpLogger.ts",
-    "./LiveTelemetry": "./src/LiveTelemetry.ts"
+    "./LiveTelemetry": "./src/LiveTelemetry.ts",
+    "./graph": "./src/graph/index.ts"
   },
   "publishConfig": {
+    "bin": {
+      "slayers-effect-graph": "./dist/graph/bin.js"
+    },
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
@@ -38,13 +45,17 @@
       "./LiveTelemetry": {
         "types": "./dist/LiveTelemetry.d.ts",
         "default": "./dist/LiveTelemetry.js"
+      },
+      "./graph": {
+        "types": "./dist/graph/index.d.ts",
+        "default": "./dist/graph/index.js"
       }
     },
     "access": "public"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/dashboard/client/styles.css dist/dashboard/client/",
-    "test": "vitest run",
+    "test": "vitest run --dir src",
     "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
   },
   "devDependencies": {
@@ -52,11 +63,25 @@
     "@effect/platform-node": "catalog:",
     "@effect/tsgo": "catalog:",
     "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
     "effect": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "@effect/platform-node": "^4.2.1",
+    "effect": "^4.2.1",
+    "typescript": "7.0.2"
+  },
+  "peerDependenciesMeta": {
+    "@effect/platform-node": {
+      "optional": true
+    },
+    "typescript": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }
