@@ -33,6 +33,7 @@ Effect.runFork(program.pipe(Effect.provide(PrettyLogger.LoggerLayer)));
 | `EFFECT_SPAN_LOGS`           | `true`  | `false` falls back to Effect's pretty logger. |
 | `EFFECT_SPAN_LOG_PATTERN`    | `.`     | Only spans whose name matches appear.         |
 | `EFFECT_SPAN_LOG_ATTRIBUTES` | `false` | `true` prints span attributes next to spans.  |
+| `EFFECT_SPAN_LOG_DASHBOARD`  | `false` | `true` also prints the dashboard's own polls. |
 | `FORCE_COLOR`                |         | `0` disables colors.                          |
 
 ## `LiveTelemetry`: a dashboard in the browser
@@ -42,7 +43,8 @@ Effect.runFork(program.pipe(Effect.provide(PrettyLogger.LoggerLayer)));
 `LiveTelemetryLayer` keeps the running traces and the recently completed ones in memory, bounded
 by count, age, entries per trace and value length. `LiveTelemetryHttpLayer` serves a
 self-contained page at `/_debug/telemetry` (no build step, no CDN) and its JSON at
-`/_debug/telemetry.json`. Its own polling is kept out of both the dashboard and the terminal.
+`/_debug/telemetry.json`. Its own polling is kept out of the dashboard, and out of the terminal unless
+`EFFECT_SPAN_LOG_DASHBOARD=true`.
 
 ```ts
 const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer);

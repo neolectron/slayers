@@ -55,29 +55,41 @@ describe.each([
   });
 });
 
-describe('the dashboard', () => {
-  it('does not print its own polling requests in the terminal', async () => {
-    const written: Array<PrettySpanLog> = [];
-    const pretty = makeDevelopmentLoggerLayer((log) => written.push(log)).pipe(
-      Layer.provide(DevelopmentConfig),
-    );
-    const live = LiveTelemetryLayer.pipe(Layer.provide(DevelopmentConfig));
-    const app = HttpRouter.toWebHandler(
-      Layer.mergeAll(
-        LiveTelemetryHttpLayer.pipe(Layer.provide(DevelopmentConfig)),
-        HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
-      ).pipe(Layer.provideMerge(live), Layer.provideMerge(pretty)),
-      { disableLogger: true },
-    );
-    try {
-      await app.handler(new Request('http://localhost/_debug/telemetry'));
-      await app.handler(new Request('http://localhost/_debug/telemetry.json'));
-      await app.handler(new Request('http://localhost/hello'));
-    } finally {
-      await app.dispose();
-    }
+const runDashboardAndApp = async (config: Record<string, string>) => {
+  const written: Array<PrettySpanLog> = [];
+  const Config = ConfigProvider.layer(ConfigProvider.fromUnknown(config));
+  const pretty = makeDevelopmentLoggerLayer((log) => written.push(log)).pipe(Layer.provide(Config));
+  const live = LiveTelemetryLayer.pipe(Layer.provide(Config));
+  const app = HttpRouter.toWebHandler(
+    Layer.mergeAll(
+      LiveTelemetryHttpLayer.pipe(Layer.provide(Config)),
+      HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
+    ).pipe(Layer.provideMerge(live), Layer.provideMerge(pretty)),
+    { disableLogger: true },
+  );
+  try {
+    await app.handler(new Request('http://localhost/_debug/telemetry'));
+    await app.handler(new Request('http://localhost/_debug/telemetry.json'));
+    await app.handler(new Request('http://localhost/hello'));
+  } finally {
+    await app.dispose();
+  }
+  return written.map((log) => withoutDurations(log.plainText));
+};
 
-    expect(written.map((log) => withoutDurations(log.plainText))).toEqual([
+describe('the dashboard', () => {
+  it('does not print its own polling requests in the terminal by default', async () => {
+    expect(await runDashboardAndApp({ NODE_ENV: 'development' })).toEqual([
+      '\n◆ ← GET /hello  ✓ <duration>',
+    ]);
+  });
+
+  it('prints them when EFFECT_SPAN_LOG_DASHBOARD is true', async () => {
+    expect(
+      await runDashboardAndApp({ NODE_ENV: 'development', EFFECT_SPAN_LOG_DASHBOARD: 'true' }),
+    ).toEqual([
+      '\n◆ ← GET /_debug/telemetry  ✓ <duration>',
+      '\n◆ ← GET /_debug/telemetry.json  ✓ <duration>',
       '\n◆ ← GET /hello  ✓ <duration>',
     ]);
   });

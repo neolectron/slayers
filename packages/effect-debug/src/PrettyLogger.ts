@@ -89,6 +89,7 @@ interface DevTreeState {
   readonly spanPattern: RegExp;
   readonly logSpanAttributes: boolean;
   readonly useColors: boolean;
+  readonly logDashboardSpans: boolean;
   readonly write: PrettySpanWriter;
 }
 
@@ -347,7 +348,8 @@ class DevelopmentSpan extends Tracer.NativeSpan {
 
     node.endTime = endTime;
     node.exit = exit;
-    if (node.parent !== undefined || this.attributes.get(dashboardAttribute) === true) return;
+    if (node.parent !== undefined) return;
+    if (!this.state.logDashboardSpans && this.attributes.get(dashboardAttribute) === true) return;
 
     this.state.write({
       traceId: this.delegate.traceId,
@@ -431,7 +433,7 @@ const makeDevelopmentLogger = (state: DevTreeState) =>
  * Buffers each development trace until its root span ends, then renders its spans,
  * events, and logs as one ordered tree and hands it to `write`. Outside development it
  * provides nothing. Configured by `EFFECT_SPAN_LOGS`, `EFFECT_SPAN_LOG_ATTRIBUTES`,
- * `EFFECT_SPAN_LOG_PATTERN` and `FORCE_COLOR`.
+ * `EFFECT_SPAN_LOG_PATTERN`, `EFFECT_SPAN_LOG_DASHBOARD` and `FORCE_COLOR`.
  */
 export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToConsole) =>
   Layer.unwrap(
@@ -445,6 +447,10 @@ export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToCons
       if (!logEffectSpans) return Logger.layer([Logger.consolePretty()]);
 
       const logSpanAttributes = yield* Config.Boolean('EFFECT_SPAN_LOG_ATTRIBUTES').pipe(
+        Config.withDefault(false),
+      );
+      // The live telemetry dashboard polls every 750ms: its requests stay out of the terminal unless asked for.
+      const logDashboardSpans = yield* Config.Boolean('EFFECT_SPAN_LOG_DASHBOARD').pipe(
         Config.withDefault(false),
       );
       const forceColor = yield* Config.String('FORCE_COLOR').pipe(Config.withDefault(''));
@@ -464,6 +470,7 @@ export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToCons
             spanPattern,
             logSpanAttributes,
             useColors: forceColor !== '0',
+            logDashboardSpans,
             write,
           };
           const loggers = new Set(
