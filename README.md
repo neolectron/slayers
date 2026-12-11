@@ -78,25 +78,68 @@ import * as EffectKysely from '@slayers/effect-kysely';
 class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>()('app/Database') {
   static readonly layer = Layer.effect(this, EffectKysely.scoped(connect)); // destroyed with its scope
 }
-
-yield *
-  db.transaction((trx) =>
-    Effect.gen(function* () {
-      // BEGIN
-      yield* trx.insertInto('orders').values(order).$call(trx.execute);
-      yield* reserveStock(order); // a function that never sees `trx` joins too
-      yield* trx.afterCommit(sendConfirmation(order)); // only once committed
-      // COMMIT, or ROLLBACK if anything above failed
-    }),
-  );
 ```
 
-Inside a transaction, every query run through `db`, at any depth of the call stack, uses that
-transaction's connection, so you can also skip the callback: `effect.pipe(db.transaction)`, or
-`EffectKysely.transactional(Database)` as the last argument of an `Effect.fn` to make its body one
-transaction. A failure, a defect or an interruption rolls it back. A transaction inside a transaction becomes a savepoint. PostgreSQL
-errors become `SqlError`s with a reason you can match, like `UniqueViolation`.
-[More](packages/effect-kysely/README.md).
+A transaction is the effect you wrap: it begins when that effect starts, commits when it succeeds,
+and rolls back if it fails, dies or is interrupted. Three ways to write it, same behavior.
+
+**With a callback**, as in Kysely:
+
+```ts
+const placeOrder = (order: NewOrder) =>
+  Effect.gen(function* () {
+    const db = yield* Database;
+    yield* db.transaction((trx) =>
+      Effect.gen(function* () {
+        // BEGIN
+        yield* trx.insertInto('orders').values(order).$call(trx.execute);
+        yield* reserveStock(order); // a function that never sees `trx` joins too
+        yield* trx.afterCommit(sendConfirmation(order)); // only once committed
+        // COMMIT, or ROLLBACK if anything above failed
+      }),
+    );
+  });
+```
+
+**Without `trx`**: inside a transaction, every query run through `db`, at any depth of the call
+stack, uses the transaction's connection, so repository functions need no transaction argument:
+
+```ts
+// Repository functions: they know the database, not whether a transaction is open.
+const insertOrder = (order: NewOrder) =>
+  Database.use((db) => db.insertInto('orders').values(order).$call(db.execute));
+const reserveStock = (order: NewOrder) =>
+  Database.use((db) => db.updateTable('stock').set(…).where(…).$call(db.execute));
+
+const placeOrder = (order: NewOrder) =>
+  Effect.gen(function* () {
+    const db = yield* Database;
+    yield* Effect.gen(function* () {
+      // BEGIN
+      yield* insertOrder(order);
+      yield* reserveStock(order);
+      yield* db.afterCommit(sendConfirmation(order));
+      // COMMIT, or ROLLBACK if anything above failed
+    }).pipe(db.transaction);
+  });
+```
+
+**On a whole `Effect.fn`**: the function body is the transaction, BEGIN on its first line and
+COMMIT after its last:
+
+```ts
+const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
+  const db = yield* Database;
+  yield* insertOrder(order);
+  yield* reserveStock(order);
+  yield* db.afterCommit(sendConfirmation(order));
+}, EffectKysely.transactional(Database));
+```
+
+A transaction inside a transaction becomes a savepoint. Functions that are only correct inside a
+transaction (`FOR UPDATE`, advisory locks) can say so with `EffectKysely.requireTransaction`, and
+calling them outside one is a type error. PostgreSQL errors become `SqlError`s with a reason you
+can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 
 ## policy
 

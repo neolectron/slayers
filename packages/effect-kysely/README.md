@@ -31,7 +31,7 @@ const findOrder = (id: number) =>
 ## Transactions
 
 A transaction is an effect you wrap. It **begins** when the wrapped effect starts and **commits**
-when it succeeds; it **rolls back** if it fails, dies or is interrupted. Two ways to write it.
+when it succeeds; it **rolls back** if it fails, dies or is interrupted. Three ways to write it.
 
 The classic callback, as in Kysely:
 
@@ -116,8 +116,11 @@ const bookSlot = (id: SlotId) =>
     yield* markTaken(id);
   }); // also requires Transaction
 
-yield * bookSlot(id); // type error: Transaction is missing
-yield * bookSlot(id).pipe(db.transaction); // ok
+Effect.gen(function* () {
+  const db = yield* Database;
+  yield* bookSlot(id); // type error: Transaction is missing
+  yield* bookSlot(id).pipe(db.transaction); // ok
+});
 ```
 
 `db.savepoint` requires one too, since it only makes sense inside a transaction. Leave
