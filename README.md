@@ -154,11 +154,15 @@ can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 ```ts
 import * as Policy from '@slayers/policy';
 
-const Auth = Policy.make({ actor: Actor, key: 'app/Auth' }); // Actor: your Schema of users, agents…
+const Auth = Policy.make({
+  actor: Actor, // your Schema of users, agents…
+  key: 'app/Auth',
+  roles: (actor) => userOf(actor)?.roles ?? [], // where an actor's roles are: types Auth.hasRole
+});
 
 export const OrderPolicy = {
   /** Any order: a role check, a predicate over the actor. */
-  read: Auth.policy('order:read', hasRole('admin')),
+  read: Auth.policy('order:read', Auth.hasRole('admin')),
   /** One's own order: it needs the order's owner, so it is an effect. */
   readOwn: (orderId: string) =>
     Auth.policyEffect('order:read-own', (actor) =>
@@ -166,10 +170,13 @@ export const OrderPolicy = {
         Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
-  list: Auth.policy('order:list', hasRole('admin')),
-  listOwn: Auth.policy('order:list-own', hasRole('sdr')),
+  list: Auth.policy('order:list', Auth.hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', Auth.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
-  refund: Auth.policy('order:refund', (actor) => Schema.is(User)(actor) && hasRole('admin')(actor)),
+  refund: Auth.policy(
+    'order:refund',
+    (actor) => Schema.is(User)(actor) && Auth.hasRole('admin')(actor),
+  ),
 };
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
@@ -194,8 +201,8 @@ const listOrders = Effect.fn('Orders.list')(function* () {
 });
 ```
 
-`Orders` is your repository, and `hasRole` and `userOf` small helpers over your actor type
-([full example](packages/policy/README.md#2-define-policies)). A policy is a named check: a
+`Orders` is your repository, and `userOf` a small helper over your actor type
+([full example](packages/policy/README.md#1-define-your-actors)). A policy is a named check: a
 predicate over the actor, or an effect when it needs data. `Policy.any` tries alternatives in
 order, so `read` and `read-own` stay two permissions you grant separately.
 

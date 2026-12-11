@@ -23,8 +23,6 @@ const Agent = Schema.TaggedStruct('Agent', { runId: Schema.String, onBehalfOf: U
 const System = Schema.TaggedStruct('System', { process: Schema.String });
 export const Actor = Schema.Union([User, Agent, System]);
 
-export const Auth = Policy.make({ actor: Actor, key: 'my-app/Auth' });
-
 /** The user an actor is or acts for; a system process acts for nobody. */
 const userOf = (actor: typeof Actor.Type) =>
   Match.valueTags(actor, {
@@ -33,11 +31,18 @@ const userOf = (actor: typeof Actor.Type) =>
     System: () => undefined,
   });
 
-const hasRole = (role: typeof Role.Type) => (actor: typeof Actor.Type) =>
-  userOf(actor)?.roles.includes(role) === true;
+export const Auth = Policy.make({
+  actor: Actor,
+  key: 'my-app/Auth',
+  // Where an actor's roles are: an agent holds those of the user it acts for.
+  roles: (actor) => userOf(actor)?.roles ?? [],
+});
 ```
 
-Tell actors apart with `Match` and `Schema.is`, never by reading `_tag` yourself.
+`roles` is optional: it tells the library where your actors keep their roles, so
+`Auth.hasRole` only accepts roles your schema declares (`Auth.hasRole('owner')` is a type error
+here). Without it, an application has no roles and `hasRole` takes none. Tell actors apart with
+`Match` and `Schema.is`, never by reading `_tag` yourself.
 
 `Auth` is typed from the schema, with no type argument or declaration merging:
 
@@ -46,6 +51,7 @@ Tell actors apart with `Match` and `Schema.is`, never by reading `_tag` yourself
 | `Auth.CurrentActor`               | The `Context.Service` holding the actor. Its identifier type is `typeof Auth.CurrentActor.Identifier`. |
 | `Auth.currentActor`               | `Effect<Actor, never, CurrentActor>`.                                                                  |
 | `Auth.provide(actor)`             | Pipeable: runs an effect as `actor`.                                                                   |
+| `Auth.hasRole('admin')`           | A predicate: whether an actor holds one of these roles, read with `roles`. Typed from it.              |
 | `Auth.refine(User)`               | The current actor narrowed to one member, or `Forbidden`. Not a policy.                                |
 | `Auth.policy(name, allows)`       | A named policy from a predicate over the actor.                                                        |
 | `Auth.policyEffect(name, allows)` | A named policy from an effectful predicate: it may read services and fail.                             |
@@ -59,7 +65,7 @@ separately.
 ```ts
 export const OrderPolicy = {
   /** Any order: a role check, a predicate over the actor. */
-  read: Auth.policy('order:read', hasRole('admin')),
+  read: Auth.policy('order:read', Auth.hasRole('admin')),
   /** One's own order: it needs the order's owner, so it is an effect. */
   readOwn: (orderId: string) =>
     Auth.policyEffect('order:read-own', (actor) =>
@@ -67,10 +73,13 @@ export const OrderPolicy = {
         Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
-  list: Auth.policy('order:list', hasRole('admin')),
-  listOwn: Auth.policy('order:list-own', hasRole('sdr')),
+  list: Auth.policy('order:list', Auth.hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', Auth.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
-  refund: Auth.policy('order:refund', (actor) => Schema.is(User)(actor) && hasRole('admin')(actor)),
+  refund: Auth.policy(
+    'order:refund',
+    (actor) => Schema.is(User)(actor) && Auth.hasRole('admin')(actor),
+  ),
 };
 ```
 
