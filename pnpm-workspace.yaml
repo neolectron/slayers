@@ -4,12 +4,12 @@ packages:
 
 catalog:
   typescript: 7.0.2
-  '@effect/tsgo': 0.70.0
-  '@effect/language-service': 0.87.4
-  effect: 4.0.5
-  '@effect/platform-node': 4.0.5
-  '@effect/platform-node-shared': 4.0.5
-  '@effect/vitest': 4.0.5
+  '@effect/tsgo': 0.76.2
+  '@effect/language-service': 0.87.5
+  effect: 4.2.1
+  '@effect/platform-node': 4.2.1
+  '@effect/platform-node-shared': 4.2.1
+  '@effect/vitest': 4.2.1
   '@electric-sql/pglite': ^0.5.16
   kysely: 0.29.4
   vitest: 5.0.5
@@ -25,4 +25,4 @@ patchedDependencies:
   kysely@0.29.4: patches/kysely@0.29.4.patch
 
 overrides:
-  '@effect/platform-node-shared': 4.0.5
+  '@effect/platform-node-shared': 4.2.1
