@@ -5,12 +5,13 @@ import { HttpRouter } from 'effect/http';
 import { afterAll, describe, expect, it } from 'vitest';
 import { LiveTelemetry, LiveTelemetryHttpLayer, LiveTelemetryLayer } from './LiveTelemetry.ts';
 
-const DevelopmentConfig = ConfigProvider.layer(
-  ConfigProvider.fromUnknown({ NODE_ENV: 'development', FORCE_COLOR: '0' }),
+// NODE_ENV=production proves the layers do what they say whatever the environment.
+const TestConfig = ConfigProvider.layer(
+  ConfigProvider.fromUnknown({ NODE_ENV: 'production', FORCE_COLOR: '0' }),
 );
-const TestLiveTelemetryLayer = LiveTelemetryLayer.pipe(Layer.provide(DevelopmentConfig));
+const TestLiveTelemetryLayer = LiveTelemetryLayer.pipe(Layer.provide(TestConfig));
 const TestLiveTelemetryHttpLayer = LiveTelemetryHttpLayer.pipe(
-  Layer.provide([DevelopmentConfig, NodeServices.layer]),
+  Layer.provide([TestConfig, NodeServices.layer]),
   Layer.provideMerge(TestLiveTelemetryLayer),
 );
 const server = HttpRouter.toWebHandler(TestLiveTelemetryHttpLayer, { disableLogger: true });
@@ -18,7 +19,7 @@ const server = HttpRouter.toWebHandler(TestLiveTelemetryHttpLayer, { disableLogg
 afterAll(() => server.dispose());
 
 describe('LiveTelemetryHttpLayer', () => {
-  it('serves the self-contained runtime visualizer', async () => {
+  it('serves the self-contained runtime visualizer, even with NODE_ENV=production', async () => {
     const response = await server.handler(new Request('http://localhost/_debug/telemetry'));
 
     expect(response.status).toBe(200);
@@ -44,7 +45,6 @@ describe('LiveTelemetryHttpLayer', () => {
       Layer.provide(
         ConfigProvider.layer(
           ConfigProvider.fromUnknown({
-            NODE_ENV: 'development',
             EFFECT_DEBUG_TRACE_LIMIT: 1,
             EFFECT_DEBUG_TRACE_ENTRY_LIMIT: 1,
           }),

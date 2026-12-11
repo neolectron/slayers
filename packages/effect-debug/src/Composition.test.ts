@@ -3,12 +3,10 @@ import { ConfigProvider, Effect, Layer } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
 import { describe, expect, it } from 'vitest';
 import { LiveTelemetry, LiveTelemetryHttpLayer, LiveTelemetryLayer } from './LiveTelemetry.ts';
-import { makeDevelopmentLoggerLayer, type PrettySpanLog } from './PrettyLogger.ts';
+import { makePrettyLoggerLayer, type PrettySpanLog } from './PrettyLogger.ts';
 
 const withoutDurations = (output: string) => output.replaceAll(/(?:\d+\.\d+|\d+)ms/g, '<duration>');
-const DevelopmentConfig = ConfigProvider.layer(
-  ConfigProvider.fromUnknown({ NODE_ENV: 'development' }),
-);
+const TestConfig = ConfigProvider.layer(ConfigProvider.fromUnknown({}));
 
 const program = Effect.gen(function* () {
   yield* Effect.logInfo('outer');
@@ -21,10 +19,10 @@ describe.each([
 ] as const)('PrettyLogger stacked with LiveTelemetry (%s)', (_, prettyPosition) => {
   it('keeps one nested tree in both, with logs on their spans', async () => {
     const written: Array<PrettySpanLog> = [];
-    const pretty = makeDevelopmentLoggerLayer((log) => written.push(log)).pipe(
-      Layer.provide(DevelopmentConfig),
+    const pretty = makePrettyLoggerLayer((log) => written.push(log)).pipe(
+      Layer.provide(TestConfig),
     );
-    const live = LiveTelemetryLayer.pipe(Layer.provide(DevelopmentConfig));
+    const live = LiveTelemetryLayer.pipe(Layer.provide(TestConfig));
     // The layer provided last is built first, so it is the one decorated by the other.
     const layer =
       prettyPosition === 'outside'
@@ -59,7 +57,7 @@ describe.each([
 const runDashboardAndApp = async (config: Record<string, string>) => {
   const written: Array<PrettySpanLog> = [];
   const Config = ConfigProvider.layer(ConfigProvider.fromUnknown(config));
-  const pretty = makeDevelopmentLoggerLayer((log) => written.push(log)).pipe(Layer.provide(Config));
+  const pretty = makePrettyLoggerLayer((log) => written.push(log)).pipe(Layer.provide(Config));
   const live = LiveTelemetryLayer.pipe(Layer.provide(Config));
   const app = HttpRouter.toWebHandler(
     Layer.mergeAll(
@@ -80,15 +78,11 @@ const runDashboardAndApp = async (config: Record<string, string>) => {
 
 describe('the dashboard', () => {
   it('does not print its own polling requests in the terminal by default', async () => {
-    expect(await runDashboardAndApp({ NODE_ENV: 'development' })).toEqual([
-      '\n◆ ← GET /hello  ✓ <duration>',
-    ]);
+    expect(await runDashboardAndApp({})).toEqual(['\n◆ ← GET /hello  ✓ <duration>']);
   });
 
   it('prints them when EFFECT_SPAN_LOG_DASHBOARD is true', async () => {
-    expect(
-      await runDashboardAndApp({ NODE_ENV: 'development', EFFECT_SPAN_LOG_DASHBOARD: 'true' }),
-    ).toEqual([
+    expect(await runDashboardAndApp({ EFFECT_SPAN_LOG_DASHBOARD: 'true' })).toEqual([
       '\n◆ ← GET /_debug/telemetry  ✓ <duration>',
       '\n◆ ← GET /_debug/telemetry/api/snapshot.json  ✓ <duration>',
       '\n◆ ← GET /hello  ✓ <duration>',

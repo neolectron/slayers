@@ -19,7 +19,7 @@ import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
 import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
-import { Context, Data, Effect, Layer, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { Kysely, PGliteDialect } from 'kysely';
 
@@ -53,24 +53,41 @@ const Auth = Policy.make({ actor: Schema.Union([User, Anonymous]), key: 'demo/Au
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly id: number }> {}
 
+/** The owner of an order, or undefined when there is no such order. */
+const ownerOf = (id: number) =>
+  Database.use((db) =>
+    db
+      .selectFrom('orders')
+      .select('owner')
+      .where('id', '=', id)
+      .$call(db.executeTakeFirstOrUndefined),
+  ).pipe(Effect.map((row) => row?.owner));
+
 const OrderPolicy = {
-  signedIn: Auth.policy('order:list', (actor) => actor._tag === 'User'),
-  read: (owner: string) =>
-    Auth.policy('order:read', (actor) => actor._tag === 'User' && actor.id === owner),
+  /** A role check: a plain predicate over the actor. */
+  signedIn: Auth.policy('order:list', Schema.is(User)),
+  /** An ownership check: it reads the database, so it is an effect that requires `Database`. */
+  read: (id: number) =>
+    Auth.policyEffect('order:read', (actor) =>
+      Match.value(actor).pipe(
+        Match.tag('User', (user) => ownerOf(id).pipe(Effect.map((owner) => owner === user.id))),
+        Match.orElse(() => Effect.succeed(false)),
+      ),
+    ),
 };
 
 // --- Use case ----------------------------------------------------------------------------------
 
 const getOrder = Effect.fn('Orders.get')(function* (id: number) {
   const db = yield* Database;
+  // Someone else's order answers exactly like a missing one, so order ids don't leak.
+  yield* OrderPolicy.read(id).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
   yield* Effect.logDebug('loading order').pipe(Effect.annotateLogs({ 'order.id': id }));
   const order = yield* db
     .selectFrom('orders')
     .selectAll()
     .where('id', '=', id)
-    .$call(db.executeTakeFirstOrUndefined);
-  if (order === undefined) return yield* new OrderNotFound({ id });
-  yield* OrderPolicy.read(order.owner).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
+    .$call(db.executeTakeFirstOrDie);
   yield* Effect.logInfo(`served ${order.item}`);
   return order;
 }, Policy.withPolicy(OrderPolicy.signedIn));
@@ -115,7 +132,7 @@ const Server = HttpRouter.serve(Routes, {
 }).pipe(
   Layer.provide(Database.layer),
   Layer.provide(LiveTelemetry.LiveTelemetryLayer),
-  Layer.provide(PrettyLogger.LoggerLayer),
+  Layer.provide([PrettyLogger.PrettyLoggerLayer, PrettyLogger.LogLevelLayer]),
   Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
 );
 

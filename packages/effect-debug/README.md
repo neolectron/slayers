@@ -1,7 +1,9 @@
 # @slayers/effect-debug
 
-See what your Effect program did, from the terminal or the browser. Three layers, all driven by
-`Config`, all silent outside `NODE_ENV=development` unless noted.
+See what your Effect program did, from the terminal or the browser. Each layer does what its name
+says as soon as you provide it, whatever the environment: none of them reads `NODE_ENV`. Choose
+which ones run where yourself ([see below](#choosing-by-environment)). Their tuning is read with
+`Config`.
 
 ```ts
 import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
@@ -16,25 +18,43 @@ duration and outcome, the logs and span events in the order they happened, and t
 failure under the span it failed in. A failed trace goes to stderr.
 
 ```ts
-Effect.runFork(program.pipe(Effect.provide(PrettyLogger.LoggerLayer)));
+Effect.runFork(program.pipe(Effect.provide(PrettyLogger.PrettyLoggerLayer)));
 ```
 
-| Export                              | What it does                                                                     |
-| ----------------------------------- | -------------------------------------------------------------------------------- |
-| `LoggerLayer`                       | Span trees in development, one JSON line per log elsewhere, and the `LOG_LEVEL`. |
-| `DevelopmentLoggerLayer`            | Only the span trees.                                                             |
-| `makeDevelopmentLoggerLayer(write)` | The span trees, handed to `write` (a file, a test buffer…) instead of console.   |
-| `ProductionLoggerLayer`             | Only the JSON lines, outside development.                                        |
-| `LogLevelLayer`                     | `LOG_LEVEL`, defaulting to `Debug` in development and `Info` elsewhere.          |
-| `withErrorLogging`                  | Logs a failure's cause before it propagates; ignores interruptions.              |
+| Export                         | What it does                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------ |
+| `PrettyLoggerLayer`            | Replaces Effect's console logger with the span trees.                          |
+| `makePrettyLoggerLayer(write)` | The span trees, handed to `write` (a file, a test buffer…) instead of console. |
+| `JsonLoggerLayer`              | Replaces Effect's console logger with one JSON line per log.                   |
+| `LogLevelLayer`                | The minimum log level from `LOG_LEVEL`, `Info` when unset.                     |
+| `withErrorLogging`             | Logs a failure's cause before it propagates; ignores interruptions.            |
+
+Both logger layers keep the other loggers you installed (an OpenTelemetry exporter…).
 
 | Config                       | Default | Effect                                        |
 | ---------------------------- | ------- | --------------------------------------------- |
-| `EFFECT_SPAN_LOGS`           | `true`  | `false` falls back to Effect's pretty logger. |
 | `EFFECT_SPAN_LOG_PATTERN`    | `.`     | Only spans whose name matches appear.         |
 | `EFFECT_SPAN_LOG_ATTRIBUTES` | `false` | `true` prints span attributes next to spans.  |
 | `EFFECT_SPAN_LOG_DASHBOARD`  | `false` | `true` also prints the dashboard's own polls. |
 | `FORCE_COLOR`                |         | `0` disables colors.                          |
+
+### Choosing by environment
+
+Trees on your machine, JSON lines in production, decided by your own `NODE_ENV`:
+
+```ts
+const LoggerLayer = Layer.unwrap(
+  Config.String('NODE_ENV').pipe(
+    Config.withDefault('development'),
+    Effect.map((env) =>
+      env === 'development' ? PrettyLogger.PrettyLoggerLayer : PrettyLogger.JsonLoggerLayer,
+    ),
+  ),
+);
+```
+
+The same goes for the dashboard: provide `LiveTelemetryLayer` and `LiveTelemetryHttpLayer` only
+where you want them (`Layer.empty` elsewhere).
 
 ## `LiveTelemetry`: a dashboard in the browser
 
@@ -49,7 +69,7 @@ const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer);
 
 HttpRouter.serve(Routes).pipe(
   Layer.provide(LiveTelemetry.LiveTelemetryLayer),
-  Layer.provide(PrettyLogger.LoggerLayer), // both stack, in either order
+  Layer.provide(PrettyLogger.PrettyLoggerLayer), // both stack, in either order
   Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })), // also gives FileSystem and Path
 );
 ```
@@ -123,7 +143,6 @@ Read the same data from code with the `LiveTelemetry` service: `telemetry.snapsh
 
 | Config                             | Default      | Effect                                                     |
 | ---------------------------------- | ------------ | ---------------------------------------------------------- |
-| `EFFECT_LIVE_TELEMETRY`            | `true`       | `false` turns the layer and routes off.                    |
 | `EFFECT_DEBUG_SERVICE_GRAPH`       |              | A JSON graph from `@slayers/effect-debug-graph` to draw.   |
 | `EFFECT_DEBUG_TRACE_LIMIT`         | `200`        | Completed traces kept.                                     |
 | `EFFECT_DEBUG_COMPLETED_TRACE_TTL` | `30 minutes` | How long a completed trace is kept.                        |
@@ -137,13 +156,21 @@ Read the same data from code with the `LiveTelemetry` service: `telemetry.snapsh
 The page needs a recent browser (it uses an import map, `popover`, CSS anchor positioning and
 `zoom`); its tests run it in Chrome.
 
-## `HttpLogger`: quiet HTTP logs, useful span names
+## `HttpLogger`: log the 5xx, not every request
 
-Effect's `HttpMiddleware.logger` logs every request. `httpErrorLogger` logs only 5xx responses
-and defects, once, with their cause and path (never the query string), and records
-`http.server.request.count` and `http.server.request.duration` for every request but `OPTIONS`
-and health probes (`unmeteredPaths` in `makeHttpErrorLogger`). It runs in
-every environment.
+Effect's default `HttpMiddleware.logger` writes one log line for every request. Once requests
+are spans (in the trees, the dashboard or your tracing backend), those lines only repeat them,
+and the few that matter, the server errors, drown among them.
+
+`httpErrorLogger` replaces it:
+
+- successful and 4xx responses log nothing: they are already visible as spans and in the metrics;
+- each 5xx response or defect is logged exactly once, at `Error`, with its cause, method, path
+  (never the query string) and status;
+- every request is counted in `http.server.request.count` and timed in
+  `http.server.request.duration`, by method, route template (`/users/:id`, not the concrete
+  path), status code and outcome. `OPTIONS` and health probes are left out (`unmeteredPaths` in
+  `makeHttpErrorLogger`).
 
 ```ts
 HttpRouter.serve(Routes, { disableLogger: true, middleware: HttpLogger.httpErrorLogger });

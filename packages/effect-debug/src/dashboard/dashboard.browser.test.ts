@@ -258,14 +258,15 @@ const Routes = Layer.mergeAll(
   LiveTelemetryHttpLayer,
 );
 
-const Development = ConfigProvider.layer(ConfigProvider.fromUnknown({ NODE_ENV: 'development' }));
+// The dashboard does not look at NODE_ENV: it is served the same in production.
+const Production = ConfigProvider.layer(ConfigProvider.fromUnknown({ NODE_ENV: 'production' }));
 
 const startServer = async () => {
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(Routes, { disableLogger: true }).pipe(
       Layer.provide(LiveTelemetryLayer),
       Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0 })),
-      Layer.provide(Development),
+      Layer.provide(Production),
     ),
   );
   const address = await runtime.runPromise(
@@ -547,7 +548,7 @@ describe('the packed package', () => {
     writeFileSync(join(consumer, 'server.js'), consumerServer);
     child = spawn('node', ['server.js'], {
       cwd: consumer,
-      env: { ...process.env, NODE_ENV: 'development' },
+      env: { ...process.env, NODE_ENV: 'production' },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     url = await new Promise<string>((resolve, reject) => {

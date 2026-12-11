@@ -38,24 +38,52 @@ export const Auth = Policy.make({ actor: Actor, key: 'my-app/Auth' });
 
 ## 2. Define policies
 
-Policies are plain values (or functions, when they take arguments). Role checks are plain
-predicates you compose.
+Policies are plain values (or functions, when they take arguments). Tell actors apart with
+`Schema.is` and `Match`, never by reading `_tag` yourself.
+
+A **role check** is a predicate over the actor:
 
 ```ts
-const isAdmin = (actor: typeof Actor.Type) => actor._tag === 'User' && actor.admin;
+const isAdmin = (actor: typeof Actor.Type) => Schema.is(User)(actor) && actor.admin;
 
 export const DocumentPolicy = {
-  read: Auth.policy('document:read', (actor) => actor._tag !== 'System'),
+  read: Auth.policy('document:read', Schema.is(Schema.Union([User, Agent]))),
   administer: Auth.policy('document:administer', isAdmin),
-  /** Ownership: reads the repository, so it requires `Documents`. */
+  // …
+};
+```
+
+An **ownership check** needs data, so it is an effect: `policyEffect` takes a function from the
+actor to an `Effect<boolean>`, which may use services and fail. Here a user may edit their own
+documents, and an agent the documents of the user it acts for:
+
+```ts
+class Documents extends Context.Service<
+  Documents,
+  { readonly ownerOf: (id: string) => Effect.Effect<string | undefined> }
+>()('my-app/Documents') {}
+
+const ownedBy = (documentId: string, userId: string) =>
+  Documents.use((documents) => documents.ownerOf(documentId)).pipe(
+    Effect.map((owner) => owner === userId),
+  );
+
+export const DocumentPolicy = {
+  // …
   edit: (documentId: string) =>
     Auth.policyEffect('document:edit', (actor) =>
-      Documents.use((documents) => documents.ownerOf(documentId)).pipe(
-        Effect.map((owner) => actor._tag === 'User' && actor.id === owner),
+      Match.value(actor).pipe(
+        Match.tag('User', (user) => ownedBy(documentId, user.id)),
+        Match.tag('Agent', (agent) => ownedBy(documentId, agent.onBehalfOf.id)),
+        Match.tag('System', () => Effect.succeed(false)),
+        Match.exhaustive,
       ),
     ),
 };
 ```
+
+`Match.exhaustive` makes adding an actor to the union a type error here until you decide what it
+may do. This whole example runs as a test: [`Readme.test.ts`](src/Readme.test.ts).
 
 `DocumentPolicy.edit(id)` is an `Effect<void, Forbidden, CurrentActor | Documents>`: its error and
 requirements are inferred. Each named policy runs in a `Policy.<name>` span annotated

@@ -1,25 +1,19 @@
-import { ConfigProvider, Effect, Layer, Logger } from 'effect';
+import { Config, ConfigProvider, Effect, Layer, Logger, References } from 'effect';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  DevelopmentLoggerLayer,
-  LoggerLayer,
-  makeDevelopmentLoggerLayer,
+  JsonLoggerLayer,
+  LogLevelLayer,
+  makePrettyLoggerLayer,
+  PrettyLoggerLayer,
   type PrettySpanLog,
 } from './PrettyLogger.ts';
 
 const withoutDurations = (output: string) => output.replaceAll(/(?:\d+\.\d+|\d+)ms/g, '<duration>');
-const testLoggerLayer = DevelopmentLoggerLayer.pipe(
-  Layer.provide(
-    ConfigProvider.layer(
-      ConfigProvider.fromUnknown({
-        NODE_ENV: 'development',
-        FORCE_COLOR: '0',
-      }),
-    ),
-  ),
-);
+const withConfig = (config: Record<string, string>) =>
+  Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(config)));
+const testLoggerLayer = PrettyLoggerLayer.pipe(withConfig({ FORCE_COLOR: '0' }));
 
-describe('DevelopmentLoggerLayer', () => {
+describe('PrettyLoggerLayer', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -59,9 +53,7 @@ describe('DevelopmentLoggerLayer', () => {
 
   it('hands each finished tree to a custom writer, with and without colors', async () => {
     const written: Array<PrettySpanLog> = [];
-    const layer = makeDevelopmentLoggerLayer((log) => written.push(log)).pipe(
-      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ NODE_ENV: 'development' }))),
-    );
+    const layer = makePrettyLoggerLayer((log) => written.push(log)).pipe(withConfig({}));
 
     await Effect.runPromise(
       Effect.logInfo('hello').pipe(Effect.withSpan('Greeter.greet'), Effect.provide(layer)),
@@ -93,29 +85,89 @@ describe('DevelopmentLoggerLayer', () => {
   });
 });
 
-describe('production LoggerLayer', () => {
+describe('the logger layers ignore NODE_ENV', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('preserves an installed exporter and writes only one JSON console record', async () => {
+  it('renders the tree when NODE_ENV=production', async () => {
+    const written: Array<PrettySpanLog> = [];
+    const layer = makePrettyLoggerLayer((log) => written.push(log)).pipe(
+      withConfig({ NODE_ENV: 'production' }),
+    );
+
+    await Effect.runPromise(
+      Effect.logInfo('hello').pipe(Effect.withSpan('Greeter.greet'), Effect.provide(layer)),
+    );
+
+    expect(written.map((log) => withoutDurations(log.plainText))).toEqual([
+      `\n◆ Greeter.greet  ✓ <duration>\n└─ ● INFO  hello`,
+    ]);
+  });
+
+  it('writes JSON lines when NODE_ENV=development, keeping an installed exporter', async () => {
     const exported: string[] = [];
     const exporter = Logger.make(({ message }) => {
       exported.push(String(message));
     });
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const layer = LoggerLayer.pipe(
+    const layer = JsonLoggerLayer.pipe(
       Layer.provideMerge(Logger.layer([Logger.defaultLogger, Logger.tracerLogger, exporter])),
-      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ NODE_ENV: 'production' }))),
+      withConfig({ NODE_ENV: 'development' }),
     );
 
-    await Effect.runPromise(
-      Effect.logInfo('production exporter regression').pipe(Effect.provide(layer)),
-    );
+    await Effect.runPromise(Effect.logInfo('exporter regression').pipe(Effect.provide(layer)));
 
-    expect(exported).toEqual(['production exporter regression']);
+    expect(exported).toEqual(['exporter regression']);
     expect(consoleLog).toHaveBeenCalledOnce();
     expect(JSON.parse(String(consoleLog.mock.calls[0]?.[0]))).toMatchObject({
-      message: 'production exporter regression',
+      message: 'exporter regression',
       level: 'INFO',
     });
+  });
+});
+
+describe('LogLevelLayer', () => {
+  const minimumLevel = (config: Record<string, string>) =>
+    Effect.runPromise(
+      Effect.service(References.MinimumLogLevel).pipe(
+        Effect.provide(LogLevelLayer.pipe(withConfig(config))),
+      ),
+    );
+
+  it('reads LOG_LEVEL', async () => {
+    expect(await minimumLevel({ LOG_LEVEL: 'Debug' })).toBe('Debug');
+  });
+
+  it('defaults to Info whatever NODE_ENV says', async () => {
+    expect(await minimumLevel({ NODE_ENV: 'development' })).toBe('Info');
+  });
+});
+
+describe('choosing a logger from NODE_ENV, as the README shows', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // The README's snippet, as is.
+  const LoggerLayer = Layer.unwrap(
+    Config.String('NODE_ENV').pipe(
+      Config.withDefault('development'),
+      Effect.map((env) => (env === 'development' ? PrettyLoggerLayer : JsonLoggerLayer)),
+    ),
+  );
+  const run = (config: Record<string, string>) => {
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    return Effect.runPromise(
+      Effect.logInfo('hello').pipe(
+        Effect.withSpan('Greeter.greet'),
+        Effect.provide(LoggerLayer.pipe(withConfig({ FORCE_COLOR: '0', ...config }))),
+      ),
+    ).then(() => consoleLog.mock.calls.map(([line]) => withoutDurations(String(line))));
+  };
+
+  it('prints a tree in development', async () => {
+    expect(await run({})).toEqual([`\n◆ Greeter.greet  ✓ <duration>\n└─ ● INFO  hello`]);
+  });
+
+  it('prints JSON lines in production', async () => {
+    const [line] = await run({ NODE_ENV: 'production' });
+    expect(JSON.parse(line ?? '')).toMatchObject({ message: 'hello', level: 'INFO' });
   });
 });

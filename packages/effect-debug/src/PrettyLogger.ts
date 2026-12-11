@@ -315,7 +315,7 @@ const renderTree = (state: DevTreeState, root: DevSpanNode) => {
   return `\n${lines.join('\n')}`;
 };
 
-class DevelopmentSpan extends Tracer.NativeSpan {
+class PrettySpan extends Tracer.NativeSpan {
   readonly delegate: Tracer.Span;
   get [delegateKey]() {
     return this.delegate;
@@ -377,7 +377,7 @@ class DevelopmentSpan extends Tracer.NativeSpan {
   }
 }
 
-const makeDevelopmentTracer = (delegate: Tracer.Tracer, state: DevTreeState): Tracer.Tracer =>
+const makePrettyTracer = (delegate: Tracer.Tracer, state: DevTreeState): Tracer.Tracer =>
   Tracer.make({
     span(options) {
       const span = delegate.span(optionsForDelegate(options));
@@ -399,7 +399,7 @@ const makeDevelopmentTracer = (delegate: Tracer.Tracer, state: DevTreeState): Tr
       const isVisibleSpan = node !== undefined && node.span === span;
       if (isVisibleSpan) parent?.entries.push(node);
 
-      const wrappedSpan = new DevelopmentSpan(
+      const wrappedSpan = new PrettySpan(
         options,
         span,
         isVisibleSpan ? node : undefined,
@@ -415,7 +415,7 @@ const makeDevelopmentTracer = (delegate: Tracer.Tracer, state: DevTreeState): Tr
 
 const fallbackPrettyLogger = Logger.consolePretty();
 
-const makeDevelopmentLogger = (state: DevTreeState) =>
+const makePrettyLogger = (state: DevTreeState) =>
   Logger.make((options) => {
     const span = options.fiber.cache.span;
     const ownSpan =
@@ -429,23 +429,23 @@ const makeDevelopmentLogger = (state: DevTreeState) =>
     node.entries.push(new DevLogEntry({ log: Logger.formatStructured.log(options) }));
   });
 
+/** Keeps the installed loggers (exporters…) but Effect's default console one and its span-event one. */
+const withoutDefaultLoggers = (loggers: ReadonlySet<Logger.Logger<unknown, unknown>>) =>
+  new Set(
+    [...loggers].filter(
+      (logger) => logger !== Logger.defaultLogger && logger !== Logger.tracerLogger,
+    ),
+  );
+
 /**
- * Buffers each development trace until its root span ends, then renders its spans,
- * events, and logs as one ordered tree and hands it to `write`. Outside development it
- * provides nothing. Configured by `EFFECT_SPAN_LOGS`, `EFFECT_SPAN_LOG_ATTRIBUTES`,
+ * Buffers each trace until its root span ends, then renders its spans, events, and logs as one
+ * ordered tree and hands it to `write`. Replaces Effect's default console logger; a log outside
+ * any span is printed by Effect's pretty logger. Configured by `EFFECT_SPAN_LOG_ATTRIBUTES`,
  * `EFFECT_SPAN_LOG_PATTERN`, `EFFECT_SPAN_LOG_DASHBOARD` and `FORCE_COLOR`.
  */
-export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToConsole) =>
+export const makePrettyLoggerLayer = (write: PrettySpanWriter = writeToConsole) =>
   Layer.unwrap(
     Effect.gen(function* () {
-      const nodeEnv = yield* Config.String('NODE_ENV').pipe(Config.withDefault('development'));
-      if (nodeEnv !== 'development') return Layer.empty;
-
-      const logEffectSpans = yield* Config.Boolean('EFFECT_SPAN_LOGS').pipe(
-        Config.withDefault(true),
-      );
-      if (!logEffectSpans) return Logger.layer([Logger.consolePretty()]);
-
       const logSpanAttributes = yield* Config.Boolean('EFFECT_SPAN_LOG_ATTRIBUTES').pipe(
         Config.withDefault(false),
       );
@@ -464,7 +464,6 @@ export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToCons
       return Layer.effectContext(
         Effect.gen(function* () {
           const delegate = yield* Effect.tracer;
-          const currentLoggers = yield* Logger.CurrentLoggers;
           const state: DevTreeState = {
             spans: new WeakMap(),
             spanPattern,
@@ -473,15 +472,11 @@ export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToCons
             logDashboardSpans,
             write,
           };
-          const loggers = new Set(
-            [...currentLoggers].filter(
-              (logger) => logger !== Logger.defaultLogger && logger !== Logger.tracerLogger,
-            ),
-          );
-          loggers.add(makeDevelopmentLogger(state));
+          const loggers = withoutDefaultLoggers(yield* Logger.CurrentLoggers);
+          loggers.add(makePrettyLogger(state));
 
           return Context.empty().pipe(
-            Context.add(Tracer.Tracer, makeDevelopmentTracer(delegate, state)),
+            Context.add(Tracer.Tracer, makePrettyTracer(delegate, state)),
             Context.add(Logger.CurrentLoggers, loggers),
           );
         }),
@@ -489,44 +484,20 @@ export const makeDevelopmentLoggerLayer = (write: PrettySpanWriter = writeToCons
     }),
   );
 
-/** `makeDevelopmentLoggerLayer()`, writing to the console. */
-export const DevelopmentLoggerLayer = makeDevelopmentLoggerLayer();
+/** `makePrettyLoggerLayer()`, writing to the console: failed traces to stderr, others to stdout. */
+export const PrettyLoggerLayer = makePrettyLoggerLayer();
 
-/** Outside development: replaces the default logger with one JSON line per log. */
-export const ProductionLoggerLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const nodeEnv = yield* Config.String('NODE_ENV').pipe(Config.withDefault('development'));
-    if (nodeEnv === 'development') return Layer.empty;
-
-    return Layer.effectContext(
-      Effect.gen(function* () {
-        const currentLoggers = yield* Logger.CurrentLoggers;
-        const loggers = new Set(
-          [...currentLoggers].filter(
-            (logger) => logger !== Logger.defaultLogger && logger !== Logger.tracerLogger,
-          ),
-        );
-        loggers.add(Logger.consoleJson);
-        return Context.make(Logger.CurrentLoggers, loggers);
-      }),
-    );
-  }),
+/** Replaces Effect's default console logger with one JSON line per log, keeping the other loggers. */
+export const JsonLoggerLayer = Layer.effect(
+  Logger.CurrentLoggers,
+  Effect.map(Logger.CurrentLoggers, (current) =>
+    withoutDefaultLoggers(current).add(Logger.consoleJson),
+  ),
 );
 
-/** `LOG_LEVEL`, defaulting to `Debug` in development and `Info` elsewhere. */
+/** The minimum log level from `LOG_LEVEL`, `Info` (Effect's own default) when unset. */
 export const LogLevelLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const nodeEnv = yield* Config.String('NODE_ENV').pipe(Config.withDefault('development'));
-    const level = yield* Config.LogLevel('LOG_LEVEL').pipe(
-      Config.withDefault(nodeEnv === 'development' ? 'Debug' : 'Info'),
-    );
-    return Layer.succeed(References.MinimumLogLevel)(level);
-  }),
-);
-
-/** Pretty span trees in development, JSON lines elsewhere, and the `LOG_LEVEL` minimum. */
-export const LoggerLayer = Layer.mergeAll(
-  DevelopmentLoggerLayer,
-  ProductionLoggerLayer,
-  LogLevelLayer,
+  Effect.map(Config.LogLevel('LOG_LEVEL').pipe(Config.withDefault('Info')), (level) =>
+    Layer.succeed(References.MinimumLogLevel)(level),
+  ),
 );

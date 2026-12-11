@@ -43,19 +43,33 @@ graph from the span names it sees.
 import { HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
 
 const Server = HttpRouter.serve(Layer.mergeAll(Routes, LiveTelemetry.LiveTelemetryHttpLayer), {
-  disableLogger: true,
-  middleware: HttpLogger.httpErrorLogger, // logs only 5xx, once, and records request metrics
+  disableLogger: true, // Effect's default logs one line per request
+  middleware: HttpLogger.httpErrorLogger, // instead: each 5xx logged once with its cause, plus metrics
 }).pipe(
   Layer.provide(LiveTelemetry.LiveTelemetryLayer), // the dashboard's data
-  Layer.provide(PrettyLogger.LoggerLayer), // trees in development, JSON lines in production
+  Layer.provide(PrettyLogger.PrettyLoggerLayer), // one span tree per request in the terminal
   Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
 );
 ```
 
-The trees and the dashboard only run when `NODE_ENV=development` (the default). The dashboard is
-an `effect/ui` app that the server hands to the browser as plain modules, `effect` included,
-from your own `node_modules`: no build step, no CDN, no dependency but `effect`. Everything is
-configured with `Config`: see [the package README](packages/effect-debug/README.md).
+Each layer does what its name says whenever you provide it: none of them reads `NODE_ENV`. To get
+trees on your machine and JSON lines in production, choose with your own config:
+
+```ts
+const LoggerLayer = Layer.unwrap(
+  Config.String('NODE_ENV').pipe(
+    Config.withDefault('development'),
+    Effect.map((env) =>
+      env === 'development' ? PrettyLogger.PrettyLoggerLayer : PrettyLogger.JsonLoggerLayer,
+    ),
+  ),
+);
+```
+
+The dashboard is an `effect/ui` app that the server hands to the browser as plain modules,
+`effect` included, from your own `node_modules`: no build step, no CDN, no dependency but
+`effect`. Provide it only where you want it. Its tuning is read with `Config`: see
+[the package README](packages/effect-debug/README.md).
 
 ## effect-kysely
 
@@ -66,22 +80,24 @@ class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>(
   static readonly layer = Layer.effect(this, EffectKysely.scoped(connect)); // destroyed with its scope
 }
 
-const order =
-  yield *
-  db.selectFrom('orders').selectAll().where('id', '=', id).$call(db.executeTakeFirstOrUndefined); // Effect<Order | undefined, SqlError>
+// A repository function: it knows the database, not whether a transaction is open.
+const insertOrder = (order: NewOrder) =>
+  Database.use((db) => db.insertInto('orders').values(order).$call(db.execute));
 
-yield *
-  db.transaction((trx) =>
-    Effect.gen(function* () {
-      yield* trx.insertInto('orders').values(order).$call(trx.execute);
-      yield* trx.afterCommit(sendConfirmation(order)); // runs only once the transaction commits
-    }),
-  );
+const placeOrder = Effect.fn('Orders.place')(function* (order: NewOrder) {
+  const db = yield* Database;
+  yield* insertOrder(order); // joins the transaction, no `trx` passed around
+  yield* reserveStock(order); // and so does every query this one runs
+  yield* db.afterCommit(sendConfirmation(order)); // only once the transaction commits
+}, EffectKysely.transactional(Database)); // the whole use case is one transaction
 ```
 
-A failure, a defect or an interruption rolls the transaction back. A transaction inside a
-transaction becomes a savepoint. PostgreSQL errors become `SqlError`s with a reason you can match,
-like `UniqueViolation`. [More](packages/effect-kysely/README.md).
+Inside a transaction, every query run through `db`, at any depth of the call stack, uses that
+transaction's connection. Wrap a part of a program with `effect.pipe(db.transaction)`, or a whole
+`Effect.fn` with `EffectKysely.transactional(Database)`. A failure, a defect or an
+interruption rolls it back. A transaction inside a transaction becomes a savepoint. PostgreSQL
+errors become `SqlError`s with a reason you can match, like `UniqueViolation`.
+[More](packages/effect-kysely/README.md).
 
 ## policy
 
@@ -91,16 +107,22 @@ import * as Policy from '@slayers/policy';
 const Auth = Policy.make({ actor: Schema.Union([User, Anonymous]), key: 'app/Auth' });
 
 const OrderPolicy = {
-  signedIn: Auth.policy('order:list', (actor) => actor._tag === 'User'),
-  read: (owner: string) =>
-    Auth.policy('order:read', (actor) => actor._tag === 'User' && actor.id === owner),
+  /** A role check: a predicate over the actor. */
+  signedIn: Auth.policy('order:list', Schema.is(User)),
+  /** An ownership check: it reads the database, so it is an effect. */
+  read: (id: number) =>
+    Auth.policyEffect('order:read', (actor) =>
+      Match.value(actor).pipe(
+        Match.tag('User', (user) => ownerOf(id).pipe(Effect.map((owner) => owner === user.id))),
+        Match.orElse(() => Effect.succeed(false)),
+      ),
+    ),
 };
 
 const getOrder = Effect.fn('Orders.get')(function* (id: number) {
-  const order = yield* findOrder(id);
-  // A foreign order answers like a missing one, so ids don't leak.
-  yield* OrderPolicy.read(order.owner).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
-  return order;
+  // Someone else's order answers exactly like a missing one, so order ids don't leak.
+  yield* OrderPolicy.read(id).pipe(Policy.denyAs(() => new OrderNotFound({ id })));
+  return yield* findOrder(id);
 }, Policy.withPolicy(OrderPolicy.signedIn));
 ```
 

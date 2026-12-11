@@ -426,20 +426,6 @@ const makeLiveTelemetryLogger = (store: LiveTelemetryStore, retention: LiveTelem
  */
 export const LiveTelemetryLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const nodeEnv = yield* Config.String('NODE_ENV').pipe(Config.withDefault('development'));
-    const enabled = yield* Config.Boolean('EFFECT_LIVE_TELEMETRY').pipe(Config.withDefault(true));
-    if (nodeEnv !== 'development' || !enabled) {
-      return Layer.succeed(LiveTelemetry)({
-        snapshot: () => ({
-          generatedAt: new Date().toISOString(),
-          activeTraces: [],
-          completedTraces: [],
-          operations: [],
-          calls: [],
-        }),
-      });
-    }
-
     const retention: LiveTelemetryRetention = {
       historyLimit: Math.max(
         0,
@@ -500,24 +486,15 @@ export interface LiveTelemetryHttpOptions {
 }
 
 /**
- * Adds the live telemetry dashboard (`path`, default `/_debug/telemetry`) to the `HttpRouter`, in
- * development only: the page, its modules (the dashboard's own and `effect`'s, from the installed
+ * Adds the live telemetry dashboard (`path`, default `/_debug/telemetry`) to the `HttpRouter`: the
+ * page, its modules (the dashboard's own and `effect`'s, from the installed
  * copy), its read-only JSON snapshot (`${path}/api/snapshot.json`) and the static service graph
  * (`${path}/api/service-graph.json`, from the file `EFFECT_DEBUG_SERVICE_GRAPH`, or `null`).
  * Requires `LiveTelemetry`, `FileSystem` and `Path`.
  */
 export const makeLiveTelemetryHttpLayer = ({
   path = '/_debug/telemetry',
-}: LiveTelemetryHttpOptions = {}) =>
-  Layer.unwrap(
-    Effect.gen(function* () {
-      const nodeEnv = yield* Config.String('NODE_ENV').pipe(Config.withDefault('development'));
-      const enabled = yield* Config.Boolean('EFFECT_LIVE_TELEMETRY').pipe(Config.withDefault(true));
-      return nodeEnv === 'development' && enabled
-        ? Layer.effectDiscard(addDashboardRoutes({ path }))
-        : Layer.empty;
-    }),
-  );
+}: LiveTelemetryHttpOptions = {}) => Layer.effectDiscard(addDashboardRoutes({ path }));
 
 /** `makeLiveTelemetryHttpLayer()`: the dashboard at `/_debug/telemetry`. */
 export const LiveTelemetryHttpLayer = makeLiveTelemetryHttpLayer();

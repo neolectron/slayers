@@ -2,12 +2,78 @@ import { PGlite } from '@electric-sql/pglite';
 import { describe, expect, it as baseIt } from '@effect/vitest';
 import { Context, Deferred, Effect, Fiber, Layer, Ref, Stream } from 'effect';
 import { SerializationError, SqlError } from 'effect/sql/SqlError';
-import { Kysely, PGliteDialect, sql } from 'kysely';
+import {
+  type CompiledQuery,
+  type DatabaseConnection,
+  type Driver,
+  type TransactionSettings,
+  Kysely,
+  PGliteDialect,
+  sql,
+} from 'kysely';
 
 import * as EffectKysely from './EffectKysely.ts';
 
 interface DB {
   readonly settings: { readonly key: string; readonly value: string };
+}
+
+/** Every statement with the id of the connection it ran on; each acquisition gets a new id. */
+const statements: Array<{ readonly connection: number; readonly sql: string }> = [];
+
+/**
+ * PGlite has one connection that every acquisition shares, so it cannot tell a query that joined
+ * a transaction from one that did not. This dialect numbers each acquisition and records which
+ * one ran each statement.
+ */
+class TrackingDialect extends PGliteDialect {
+  override createDriver(): Driver {
+    const driver = super.createDriver();
+    const acquire = driver.acquireConnection.bind(driver);
+    const ids = new WeakMap<DatabaseConnection, number>();
+    let acquisitions = 0;
+    const control =
+      (
+        statement: 'begin' | 'commit' | 'rollback',
+        run: (connection: DatabaseConnection, settings: TransactionSettings) => Promise<void>,
+      ) =>
+      (connection: DatabaseConnection, settings: TransactionSettings) => {
+        const options = statement === 'begin' ? ` ${JSON.stringify(settings)}` : '';
+        statements.push({ connection: ids.get(connection) ?? 0, sql: statement + options });
+        return run(connection, settings);
+      };
+    return Object.assign(driver, {
+      // PGlite runs these without an SQL statement, so they are recorded here.
+      beginTransaction: control('begin', driver.beginTransaction.bind(driver)),
+      commitTransaction: control('commit', driver.commitTransaction.bind(driver)),
+      rollbackTransaction: control('rollback', driver.rollbackTransaction.bind(driver)),
+      acquireConnection: async (): Promise<DatabaseConnection> => {
+        const connection = await acquire();
+        const id = ++acquisitions;
+        const tracked = new Proxy(connection, {
+          get(target, key) {
+            if (key === 'executeQuery') {
+              return (query: { readonly sql: string }, ...rest: Array<unknown>) => {
+                statements.push({ connection: id, sql: query.sql });
+                return Reflect.apply(target.executeQuery, target, [query, ...rest]);
+              };
+            }
+            // PGlite cannot stream: one chunk holding every row is enough to see the connection.
+            if (key === 'streamQuery') {
+              return async function* (query: CompiledQuery) {
+                statements.push({ connection: id, sql: query.sql });
+                yield await target.executeQuery(query);
+              };
+            }
+            const value: unknown = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        ids.set(tracked, id);
+        return tracked;
+      },
+    });
+  }
 }
 
 class DatabaseService extends Context.Service<DatabaseService, EffectKysely.EffectKysely<DB>>()(
@@ -20,7 +86,7 @@ const TestDatabaseLayer = Layer.effect(
     Effect.promise(async () => {
       const pglite = await PGlite.create();
       await pglite.exec('CREATE TABLE settings (key text PRIMARY KEY, value text NOT NULL)');
-      return new Kysely<DB>({ dialect: new PGliteDialect({ pglite }) });
+      return new Kysely<DB>({ dialect: new TrackingDialect({ pglite }) });
     }),
   ),
 );
@@ -29,11 +95,24 @@ const TransactionDependency = Context.Service<{ readonly value: string }>(
   '@slayers/effect-kysely/test/TransactionDependency',
 );
 
+/** A repository function: it takes no transaction, it only knows the database service. */
+const insertSetting = (key: string, value: string) =>
+  DatabaseService.use((db) => db.insertInto('settings').values({ key, value }).$call(db.execute));
+
+const settingKeys = DatabaseService.use((db) =>
+  db.selectFrom('settings').select('key').orderBy('key').$call(db.execute),
+).pipe(Effect.map((rows) => rows.map(({ key }) => key)));
+
 baseIt.layer(TestDatabaseLayer)((base) => {
   const resetSettings = DatabaseService.use((db) => db.execute(sql`DELETE FROM settings`));
   const it = {
     effect: <A, E>(name: string, test: () => Effect.Effect<A, E, DatabaseService>) =>
-      base.effect(name, () => Effect.andThen(resetSettings, test())),
+      base.effect(name, () =>
+        Effect.andThen(
+          resetSettings.pipe(Effect.tap(() => Effect.sync(() => statements.splice(0)))),
+          test(),
+        ),
+      ),
   };
 
   describe('EffectKysely', () => {
@@ -53,15 +132,76 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       }),
     );
 
+    it.effect('runs every query of a transaction on its connection, wherever it is called', () =>
+      Effect.gen(function* () {
+        const db = yield* DatabaseService;
+
+        yield* Effect.gen(function* () {
+          yield* insertSetting('a', 'one');
+          yield* db
+            .withSchema('public')
+            .insertInto('settings')
+            .values({ key: 'b', value: 'two' })
+            .$call(db.execute);
+          yield* db.execute(sql`SELECT 1`);
+          const inside = yield* db.inTransaction;
+          expect(inside).toBe(true);
+        }).pipe(db.transaction);
+        yield* insertSetting('outside', 'pooled');
+
+        const begin = statements.findIndex((statement) => /^begin/i.test(statement.sql));
+        const commit = statements.findIndex((statement) => /^commit/i.test(statement.sql));
+        const transactionConnection = statements[begin]?.connection;
+        expect(begin).toBeGreaterThanOrEqual(0);
+        expect(
+          statements.slice(begin, commit + 1).map((statement) => statement.connection),
+        ).toEqual([1, 1, 1, 1, 1].map(() => transactionConnection));
+        expect(statements.at(-1)?.connection).not.toBe(transactionConnection);
+        expect(yield* db.inTransaction).toBe(false);
+      }),
+    );
+
+    it.effect('makes a whole Effect.fn one transaction with transactional', () =>
+      Effect.gen(function* () {
+        const placeOrder = Effect.fn('Orders.place')(function* (key: string) {
+          yield* insertSetting(key, 'placed');
+          yield* insertSetting(`${key}-line`, 'placed');
+          if (key === 'refused') return yield* Effect.fail('out of stock');
+        }, EffectKysely.transactional(DatabaseService));
+
+        yield* placeOrder('accepted');
+        const refused = yield* placeOrder('refused').pipe(Effect.flip);
+
+        expect(refused).toBe('out of stock');
+        expect(yield* settingKeys).toEqual(['accepted', 'accepted-line']);
+      }),
+    );
+
+    it.effect('streams rows on the transaction connection inside a transaction', () =>
+      Effect.gen(function* () {
+        const db = yield* DatabaseService;
+        yield* insertSetting('streamed', 'row');
+
+        const rows = yield* db
+          .stream(db.selectFrom('settings').select('key'))
+          .pipe(Stream.runCollect, db.transaction);
+
+        expect(rows).toEqual([{ key: 'streamed' }]);
+        const begin = statements.find((statement) => /^begin/i.test(statement.sql));
+        const select = statements.find((statement) => /^select/i.test(statement.sql));
+        expect(select?.connection).toBe(begin?.connection);
+      }),
+    );
+
     it.effect('keeps Effect services available inside a transaction', () =>
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
         const value = yield* db
-          .transaction(() => TransactionDependency)
+          .transaction(Effect.map(TransactionDependency, (dependency) => dependency.value))
           .pipe(Effect.provideService(TransactionDependency, { value: 'available' }));
 
-        expect(value).toEqual({ value: 'available' });
+        expect(value).toBe('available');
       }),
     );
 
@@ -69,26 +209,13 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        const failure = yield* db
-          .transaction((transaction) =>
-            Effect.gen(function* () {
-              yield* transaction
-                .insertInto('settings')
-                .values({ key: 'rolled-back', value: 'never committed' })
-                .$call(transaction.execute);
-              return yield* Effect.fail('rollback');
-            }),
-          )
-          .pipe(Effect.flip);
-
-        const row = yield* db
-          .selectFrom('settings')
-          .selectAll()
-          .where('key', '=', 'rolled-back')
-          .$call(db.executeTakeFirstOrUndefined);
+        const failure = yield* Effect.gen(function* () {
+          yield* insertSetting('rolled-back', 'never committed');
+          return yield* Effect.fail('rollback');
+        }).pipe(db.transaction, Effect.flip);
 
         expect(failure).toBe('rollback');
-        expect(row).toBeUndefined();
+        expect(yield* settingKeys).toEqual([]);
       }),
     );
 
@@ -96,29 +223,13 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        const exit = yield* db
-          .transaction((transaction) =>
-            Effect.gen(function* () {
-              yield* transaction
-                .insertInto('settings')
-                .values({ key: 'query-failure', value: 'first write' })
-                .$call(transaction.execute);
-              yield* transaction
-                .insertInto('settings')
-                .values({ key: 'query-failure', value: 'duplicate key' })
-                .$call(transaction.execute);
-            }),
-          )
-          .pipe(Effect.exit);
-
-        const row = yield* db
-          .selectFrom('settings')
-          .selectAll()
-          .where('key', '=', 'query-failure')
-          .$call(db.executeTakeFirstOrUndefined);
+        const exit = yield* Effect.gen(function* () {
+          yield* insertSetting('query-failure', 'first write');
+          yield* insertSetting('query-failure', 'duplicate key');
+        }).pipe(db.transaction, Effect.exit);
 
         expect(exit._tag).toBe('Failure');
-        expect(row).toBeUndefined();
+        expect(yield* settingKeys).toEqual([]);
       }),
     );
 
@@ -128,50 +239,33 @@ baseIt.layer(TestDatabaseLayer)((base) => {
         const inserted = yield* Deferred.make<void>();
 
         const fiber = yield* Effect.forkChild(
-          db.transaction((transaction) =>
-            transaction
-              .insertInto('settings')
-              .values({ key: 'interrupted', value: 'never committed' })
-              .$call(transaction.execute)
-              .pipe(
-                Effect.andThen(Deferred.succeed(inserted, undefined)),
-                Effect.andThen(Effect.never),
-              ),
+          insertSetting('interrupted', 'never committed').pipe(
+            Effect.andThen(Deferred.succeed(inserted, undefined)),
+            Effect.andThen(Effect.never),
+            db.transaction,
           ),
         );
 
         yield* Deferred.await(inserted);
         yield* Fiber.interrupt(fiber);
 
-        const row = yield* db
-          .selectFrom('settings')
-          .selectAll()
-          .where('key', '=', 'interrupted')
-          .$call(db.executeTakeFirstOrUndefined);
-        expect(row).toBeUndefined();
+        expect(yield* settingKeys).toEqual([]);
       }),
     );
 
-    it.effect('preserves Effect execution after configuring a transaction', () =>
+    it.effect('starts the transaction with its options', () =>
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        const row = yield* db.transaction({ isolationLevel: 'serializable' }, (transaction) =>
-          transaction
-            .insertInto('settings')
-            .values({ key: 'configured', value: 'committed' })
-            .returning(['key', 'value'])
-            .$call(transaction.executeTakeFirstOrError),
+        yield* insertSetting('configured', 'committed').pipe(
+          db.transactionWith({ isolationLevel: 'serializable', accessMode: 'read write' }),
         );
 
-        const persistedRow = yield* db
-          .selectFrom('settings')
-          .select(['key', 'value'])
-          .where('key', '=', 'configured')
-          .$call(db.executeTakeFirstOrError);
-
-        expect(row).toEqual({ key: 'configured', value: 'committed' });
-        expect(persistedRow).toEqual(row);
+        // PGlite ignores them, so this reads what reached the driver.
+        expect(statements.map((statement) => statement.sql)).toContain(
+          'begin {"isolationLevel":"serializable","accessMode":"read write"}',
+        );
+        expect(yield* settingKeys).toEqual(['configured']);
       }),
     );
 
@@ -179,39 +273,16 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        yield* db.transaction((transaction) =>
-          Effect.gen(function* () {
-            yield* transaction
-              .insertInto('settings')
-              .values({ key: 'outer-before', value: 'committed' })
-              .$call(transaction.execute);
+        yield* Effect.gen(function* () {
+          yield* insertSetting('outer-before', 'committed');
+          yield* Effect.gen(function* () {
+            yield* insertSetting('savepoint-only', 'rolled back');
+            return yield* Effect.fail('discard-savepoint');
+          }).pipe(db.savepoint('optional-write'), Effect.ignore);
+          yield* insertSetting('outer-after', 'committed');
+        }).pipe(db.transaction);
 
-            yield* transaction
-              .savepoint('optional-write', (savepoint) =>
-                Effect.gen(function* () {
-                  yield* savepoint
-                    .insertInto('settings')
-                    .values({ key: 'savepoint-only', value: 'rolled back' })
-                    .$call(savepoint.execute);
-                  return yield* Effect.fail('discard-savepoint');
-                }),
-              )
-              .pipe(Effect.ignore);
-
-            yield* transaction
-              .insertInto('settings')
-              .values({ key: 'outer-after', value: 'committed' })
-              .$call(transaction.execute);
-          }),
-        );
-
-        const rows = yield* db
-          .selectFrom('settings')
-          .select('key')
-          .orderBy('key')
-          .$call(db.execute);
-
-        expect(rows.map(({ key }) => key)).toEqual(['outer-after', 'outer-before']);
+        expect(yield* settingKeys).toEqual(['outer-after', 'outer-before']);
       }),
     );
 
@@ -219,37 +290,26 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        yield* db.transaction((transaction) =>
-          Effect.gen(function* () {
-            yield* transaction
-              .insertInto('settings')
-              .values({ key: 'duplicate', value: 'original' })
-              .$call(transaction.execute);
+        yield* Effect.gen(function* () {
+          yield* insertSetting('duplicate', 'original');
+          const error = yield* insertSetting('duplicate', 'rejected').pipe(
+            db.savepoint('duplicate-write'),
+            Effect.flip,
+          );
+          expect(error).toBeInstanceOf(SqlError);
+          if (error instanceof SqlError) expect(error.reason._tag).toBe('UniqueViolation');
+          yield* insertSetting('after-query-error', 'still committed');
+        }).pipe(db.transaction);
 
-            const error = yield* transaction
-              .savepoint('duplicate-write', (savepoint) =>
-                savepoint
-                  .insertInto('settings')
-                  .values({ key: 'duplicate', value: 'rejected' })
-                  .$call(savepoint.execute),
-              )
-              .pipe(Effect.flip);
+        expect(yield* settingKeys).toEqual(['after-query-error', 'duplicate']);
+      }),
+    );
 
-            expect(error).toBeInstanceOf(SqlError);
-            if (error instanceof SqlError) expect(error.reason._tag).toBe('UniqueViolation');
-
-            yield* transaction
-              .insertInto('settings')
-              .values({ key: 'after-query-error', value: 'still committed' })
-              .$call(transaction.execute);
-          }),
-        );
-
-        const count = yield* db
-          .selectFrom('settings')
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), 'integer').as('count'))
-          .$call(db.executeTakeFirstOrError);
-        expect(count.count).toBe(2);
+    it.effect('dies on a savepoint outside a transaction', () =>
+      Effect.gen(function* () {
+        const db = yield* DatabaseService;
+        const exit = yield* Effect.void.pipe(db.savepoint('nowhere'), Effect.exit);
+        expect(exit._tag).toBe('Failure');
       }),
     );
 
@@ -257,27 +317,16 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
 
-        yield* db.transaction((outer) =>
-          Effect.gen(function* () {
-            yield* outer
-              .insertInto('settings')
-              .values({ key: 'nested-outer', value: 'committed' })
-              .$call(outer.execute);
+        yield* Effect.gen(function* () {
+          yield* insertSetting('nested-outer', 'committed');
+          yield* insertSetting('nested-inner', 'rolled back').pipe(
+            Effect.andThen(Effect.fail('rollback-inner')),
+            db.transaction,
+            Effect.ignore,
+          );
+        }).pipe(db.transaction);
 
-            yield* db
-              .transaction((inner) =>
-                inner
-                  .insertInto('settings')
-                  .values({ key: 'nested-inner', value: 'rolled back' })
-                  .$call(inner.execute)
-                  .pipe(Effect.andThen(Effect.fail('rollback-inner'))),
-              )
-              .pipe(Effect.ignore);
-          }),
-        );
-
-        const rows = yield* db.selectFrom('settings').select('key').$call(db.execute);
-        expect(rows).toEqual([{ key: 'nested-outer' }]);
+        expect(yield* settingKeys).toEqual(['nested-outer']);
       }),
     );
 
@@ -285,40 +334,30 @@ baseIt.layer(TestDatabaseLayer)((base) => {
       Effect.gen(function* () {
         const db = yield* DatabaseService;
         const hooks = yield* Ref.make<string[]>([]);
+        const hook = (name: string) =>
+          db.afterCommit(Ref.update(hooks, (values) => [...values, name]));
 
-        yield* db.transaction((transaction) =>
-          Effect.gen(function* () {
-            yield* transaction.afterCommit(Ref.update(hooks, (values) => [...values, 'outer']));
-            const hooksBeforeCommit = yield* Ref.get(hooks);
-            expect(hooksBeforeCommit).toEqual([]);
+        yield* Effect.gen(function* () {
+          yield* hook('outer');
+          expect(yield* Ref.get(hooks)).toEqual([]);
+          yield* hook('discarded').pipe(
+            Effect.andThen(Effect.fail('rollback-savepoint')),
+            db.savepoint('discard-hook'),
+            Effect.ignore,
+          );
+          yield* hook('nested').pipe(db.transaction);
+        }).pipe(db.transaction);
+        expect(yield* Ref.get(hooks)).toEqual(['outer', 'nested']);
 
-            yield* transaction
-              .savepoint('discard-hook', (savepoint) =>
-                savepoint
-                  .afterCommit(Ref.update(hooks, (values) => [...values, 'discarded']))
-                  .pipe(Effect.andThen(Effect.fail('rollback-savepoint'))),
-              )
-              .pipe(Effect.ignore);
-
-            yield* db.transaction((nested) =>
-              nested.afterCommit(Ref.update(hooks, (values) => [...values, 'nested'])),
-            );
-          }),
+        yield* hook('failed-transaction').pipe(
+          Effect.andThen(Effect.fail('rollback-outer')),
+          db.transaction,
+          Effect.ignore,
         );
+        expect(yield* Ref.get(hooks)).toEqual(['outer', 'nested']);
 
-        const committedHooks = yield* Ref.get(hooks);
-        expect(committedHooks).toEqual(['outer', 'nested']);
-
-        yield* db
-          .transaction((transaction) =>
-            transaction
-              .afterCommit(Ref.update(hooks, (values) => [...values, 'failed-transaction']))
-              .pipe(Effect.andThen(Effect.fail('rollback-outer'))),
-          )
-          .pipe(Effect.ignore);
-
-        const hooksAfterRollback = yield* Ref.get(hooks);
-        expect(hooksAfterRollback).toEqual(['outer', 'nested']);
+        yield* hook('no-transaction');
+        expect(yield* Ref.get(hooks)).toEqual(['outer', 'nested', 'no-transaction']);
       }),
     );
 
@@ -327,38 +366,29 @@ baseIt.layer(TestDatabaseLayer)((base) => {
         const db = yield* DatabaseService;
         const attempts = yield* Ref.make(0);
 
-        const row = yield* db.transaction({ retry: { maxRetries: 2 } }, (transaction) =>
-          Effect.gen(function* () {
-            const attempt = yield* Ref.updateAndGet(attempts, (value) => value + 1);
-            if (attempt === 1) {
-              return yield* new SqlError({
-                reason: new SerializationError({
-                  cause: 'test',
-                  operation: 'testTransactionRetry',
-                }),
-              });
-            }
-            return yield* transaction
-              .insertInto('settings')
-              .values({ key: 'retried', value: `attempt-${attempt}` })
-              .returning(['key', 'value'])
-              .$call(transaction.executeTakeFirstOrError);
-          }),
-        );
+        const row = yield* Effect.gen(function* () {
+          const attempt = yield* Ref.updateAndGet(attempts, (value) => value + 1);
+          if (attempt === 1) {
+            return yield* new SqlError({
+              reason: new SerializationError({ cause: 'test', operation: 'testTransactionRetry' }),
+            });
+          }
+          return yield* db
+            .insertInto('settings')
+            .values({ key: 'retried', value: `attempt-${attempt}` })
+            .returning(['key', 'value'])
+            .$call(db.executeTakeFirstOrError);
+        }).pipe(db.transactionWith({ retry: { maxRetries: 2 } }));
 
-        const attemptsAfterRetry = yield* Ref.get(attempts);
-        expect(attemptsAfterRetry).toBe(2);
+        expect(yield* Ref.get(attempts)).toBe(2);
         expect(row).toEqual({ key: 'retried', value: 'attempt-2' });
 
-        yield* db
-          .transaction({ retry: { maxRetries: 2 } }, () =>
-            Ref.updateAndGet(attempts, (value) => value + 1).pipe(
-              Effect.andThen(Effect.fail('domain-failure')),
-            ),
-          )
-          .pipe(Effect.ignore);
-        const attemptsAfterFailure = yield* Ref.get(attempts);
-        expect(attemptsAfterFailure).toBe(3);
+        yield* Ref.updateAndGet(attempts, (value) => value + 1).pipe(
+          Effect.andThen(Effect.fail('domain-failure')),
+          db.transactionWith({ retry: { maxRetries: 2 } }),
+          Effect.ignore,
+        );
+        expect(yield* Ref.get(attempts)).toBe(3);
       }),
     );
 
