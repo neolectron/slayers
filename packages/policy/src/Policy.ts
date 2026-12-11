@@ -135,6 +135,18 @@ export const enforce =
       ),
     );
 
+/**
+ * `Auth.policy(name, allows)`: allows the current actor when `allows` holds. `allows` is a
+ * predicate over the actor, or an `Effect<boolean>` such as `Auth.currentActor.hasRole('admin')`.
+ */
+export interface PolicyConstructor<Actor, Current> {
+  (name: string, allows: (actor: Actor) => boolean): Effect.Effect<void, Forbidden, Current>;
+  <E, R>(
+    name: string,
+    allows: Effect.Effect<boolean, E, R>,
+  ): Effect.Effect<void, E | Forbidden, R | Current>;
+}
+
 /** The identifier of an application's current-actor service, branded by its actor type. */
 export interface CurrentActor<Actor> {
   readonly [CurrentActorTypeId]: Actor;
@@ -145,8 +157,8 @@ declare const CurrentActorTypeId: unique symbol;
  * Creates the authorization toolkit of an application whose actors decode with `actor`: the
  * current actor service, ways to provide and narrow it, and named policies over it.
  *
- * `roles` says where an actor's roles are: `Auth.hasRole` is then typed with them. Without it, an
- * application has no roles and `Auth.hasRole` takes none.
+ * `roles` says where an actor's roles are: `Auth.currentActor.hasRole` is then typed with them.
+ * Without it, an application has no roles and `hasRole` takes none.
  */
 export const make = <S extends Schema.Top, Role extends string = never>(options: {
   readonly actor: S;
@@ -157,11 +169,39 @@ export const make = <S extends Schema.Top, Role extends string = never>(options:
     `${options.key}/CurrentActor`,
   );
 
+  const holds = (actor: S['Type'], roles: ReadonlyArray<Role>) =>
+    options.roles?.(actor).some((role) => roles.includes(role)) ?? false;
+
+  // Typed by `PolicyConstructor`; inside, both forms are an effect of unknowns.
+  const policy = (
+    name: string,
+    allows: ((actor: S['Type']) => boolean) | Effect.Effect<boolean, unknown, unknown>,
+  ) =>
+    named(
+      name,
+      Effect.flatMap(
+        Effect.isEffect(allows) ? allows : Effect.map(CurrentActor, allows),
+        (allowed) => (allowed ? Effect.void : Effect.fail(forbidden)),
+      ),
+    );
+
   return {
     /** The service holding the actor a request, a tool call or a job runs as. */
     CurrentActor,
-    /** The actor the current effect runs as. */
-    currentActor: Effect.map(CurrentActor, (actor) => actor),
+    /**
+     * The actor the current effect runs as, with checks on it:
+     * `yield* Auth.currentActor.hasRole('admin')` is whether it holds one of these roles, read
+     * with `make`'s `roles` and typed from them.
+     */
+    currentActor: Object.assign(
+      Effect.map(CurrentActor, (actor) => actor),
+      {
+        hasRole: (
+          ...roles: ReadonlyArray<Role>
+        ): Effect.Effect<boolean, never, CurrentActor<S['Type']>> =>
+          Effect.map(CurrentActor, (actor) => holds(actor, roles)),
+      },
+    ),
     /** Runs `self` as `actor`. */
     provide:
       (actor: S['Type']) =>
@@ -174,21 +214,10 @@ export const make = <S extends Schema.Top, Role extends string = never>(options:
         return isMember(actor) ? Effect.succeed(actor) : Effect.fail(forbidden);
       }),
     /**
-     * Whether an actor holds one of `roles`, read with `make`'s `roles`. A predicate, for
-     * `Auth.policy('order:list', Auth.hasRole('admin'))`.
+     * The policy `name`: allows the current actor when `allows` holds. `allows` is a predicate over
+     * the actor, or an `Effect<boolean>` such as `Auth.currentActor.hasRole('admin')`.
      */
-    hasRole:
-      (...roles: ReadonlyArray<Role>) =>
-      (actor: S['Type']): boolean =>
-        options.roles?.(actor).some((role) => roles.includes(role)) ?? false,
-    /** The policy `name`: allows the current actor when `allows` holds for it. */
-    policy: (name: string, allows: (actor: S['Type']) => boolean) =>
-      named(
-        name,
-        Effect.flatMap(CurrentActor, (actor) =>
-          allows(actor) ? Effect.void : Effect.fail(forbidden),
-        ),
-      ),
+    policy: policy as unknown as PolicyConstructor<S['Type'], CurrentActor<S['Type']>>,
     /** The policy `name`: allows the current actor when the effect `allows` returns for it succeeds with true. */
     policyEffect: <E, R>(
       name: string,

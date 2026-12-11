@@ -157,12 +157,12 @@ import * as Policy from '@slayers/policy';
 const Auth = Policy.make({
   actor: Actor, // your Schema of users, agents…
   key: 'app/Auth',
-  roles: (actor) => userOf(actor)?.roles ?? [], // where an actor's roles are: types Auth.hasRole
+  roles: (actor) => userOf(actor)?.roles ?? [], // where its roles are: types Auth.currentActor.hasRole
 });
 
 export const OrderPolicy = {
-  /** Any order: a role check, a predicate over the actor. */
-  read: Auth.policy('order:read', Auth.hasRole('admin')),
+  /** Any order: a role of the current actor. */
+  read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
   /** One's own order: it needs the order's owner, so it is an effect. */
   readOwn: (orderId: string) =>
     Auth.policyEffect('order:read-own', (actor) =>
@@ -170,12 +170,13 @@ export const OrderPolicy = {
         Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
-  list: Auth.policy('order:list', Auth.hasRole('admin')),
-  listOwn: Auth.policy('order:list-own', Auth.hasRole('sdr')),
+  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
   refund: Auth.policy(
     'order:refund',
-    (actor) => Schema.is(User)(actor) && Auth.hasRole('admin')(actor),
+    // `refine` is Forbidden for anything but a User; then the role.
+    Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
   ),
 };
 

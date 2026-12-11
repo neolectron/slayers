@@ -43,8 +43,8 @@ class Orders extends Context.Service<
 >()('my-app/Orders') {}
 
 const OrderPolicy = {
-  /** Any order: a role check, a predicate over the actor. */
-  read: Auth.policy('order:read', Auth.hasRole('admin')),
+  /** Any order: a role of the current actor. */
+  read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
   /** One's own order: it needs the order's owner, so it is an effect. */
   readOwn: (orderId: string) =>
     Auth.policyEffect('order:read-own', (actor) =>
@@ -52,12 +52,13 @@ const OrderPolicy = {
         Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
-  list: Auth.policy('order:list', Auth.hasRole('admin')),
-  listOwn: Auth.policy('order:list-own', Auth.hasRole('sdr')),
+  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
   refund: Auth.policy(
     'order:refund',
-    (actor) => Schema.is(User)(actor) && Auth.hasRole('admin')(actor),
+    // `refine` is Forbidden for anything but a User; then the role.
+    Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
   ),
 };
 
@@ -112,14 +113,24 @@ const decision = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   );
 
 describe('README policies', () => {
-  it('types hasRole with the roles of the actor schema', () => {
-    // @ts-expect-error 'owner' is not a role of this application
-    Auth.hasRole('owner');
-    const NoRoles = Policy.make({ actor: Actor, key: 'my-app/NoRoles' });
-    // @ts-expect-error without `roles`, an application has no roles to check
-    NoRoles.hasRole('admin');
-    assert.strictEqual(NoRoles.hasRole()(admin), false);
-  });
+  it.effect('types currentActor.hasRole with the roles of the actor schema', () =>
+    Effect.gen(function* () {
+      // @ts-expect-error 'owner' is not a role of this application
+      void Auth.currentActor.hasRole('owner');
+      const NoRoles = Policy.make({ actor: Actor, key: 'my-app/NoRoles' });
+      // @ts-expect-error without `roles`, an application has no roles to check
+      void NoRoles.currentActor.hasRole('admin');
+
+      const isAdmin = Auth.currentActor.hasRole('admin');
+      const answers = yield* Effect.forEach([admin, agentForAdmin, sam, cron], (actor) =>
+        isAdmin.pipe(Auth.provide(actor)),
+      );
+      assert.deepStrictEqual(answers, [true, true, false, false]);
+      // `currentActor` is still the actor itself.
+      const current = yield* Auth.currentActor.pipe(Auth.provide(sam));
+      assert.deepStrictEqual(current, sam);
+    }),
+  );
 
   it.effect('getOrder: any order for an admin, one’s own for the others, not found otherwise', () =>
     Effect.gen(function* () {

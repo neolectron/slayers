@@ -40,21 +40,21 @@ export const Auth = Policy.make({
 ```
 
 `roles` is optional: it tells the library where your actors keep their roles, so
-`Auth.hasRole` only accepts roles your schema declares (`Auth.hasRole('owner')` is a type error
-here). Without it, an application has no roles and `hasRole` takes none. Tell actors apart with
+`Auth.currentActor.hasRole` only accepts roles your schema declares (`hasRole('owner')` is a type
+error here). Without it, an application has no roles and `hasRole` takes none. Tell actors apart with
 `Match` and `Schema.is`, never by reading `_tag` yourself.
 
 `Auth` is typed from the schema, with no type argument or declaration merging:
 
-| Member                            | What it is                                                                                             |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `Auth.CurrentActor`               | The `Context.Service` holding the actor. Its identifier type is `typeof Auth.CurrentActor.Identifier`. |
-| `Auth.currentActor`               | `Effect<Actor, never, CurrentActor>`.                                                                  |
-| `Auth.provide(actor)`             | Pipeable: runs an effect as `actor`.                                                                   |
-| `Auth.hasRole('admin')`           | A predicate: whether an actor holds one of these roles, read with `roles`. Typed from it.              |
-| `Auth.refine(User)`               | The current actor narrowed to one member, or `Forbidden`. Not a policy.                                |
-| `Auth.policy(name, allows)`       | A named policy from a predicate over the actor.                                                        |
-| `Auth.policyEffect(name, allows)` | A named policy from an effectful predicate: it may read services and fail.                             |
+| Member                               | What it is                                                                                               |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `Auth.CurrentActor`                  | The `Context.Service` holding the actor. Its identifier type is `typeof Auth.CurrentActor.Identifier`.   |
+| `Auth.currentActor`                  | `Effect<Actor, never, CurrentActor>`.                                                                    |
+| `Auth.currentActor.hasRole('admin')` | `Effect<boolean>`: whether the current actor holds one of these roles, read with `roles`. Typed from it. |
+| `Auth.provide(actor)`                | Pipeable: runs an effect as `actor`.                                                                     |
+| `Auth.refine(User)`                  | The current actor narrowed to one member, or `Forbidden`. Not a policy.                                  |
+| `Auth.policy(name, allows)`          | A named policy from an `Effect<boolean>` (such as `hasRole`) or a predicate over the actor.              |
+| `Auth.policyEffect(name, allows)`    | A named policy from an effectful predicate: it may read services and fail.                               |
 
 ## 2. Define policies
 
@@ -64,8 +64,8 @@ separately.
 
 ```ts
 export const OrderPolicy = {
-  /** Any order: a role check, a predicate over the actor. */
-  read: Auth.policy('order:read', Auth.hasRole('admin')),
+  /** Any order: a role of the current actor. */
+  read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
   /** One's own order: it needs the order's owner, so it is an effect. */
   readOwn: (orderId: string) =>
     Auth.policyEffect('order:read-own', (actor) =>
@@ -73,23 +73,25 @@ export const OrderPolicy = {
         Effect.map((owner) => owner !== undefined && owner === userOf(actor)?.id),
       ),
     ),
-  list: Auth.policy('order:list', Auth.hasRole('admin')),
-  listOwn: Auth.policy('order:list-own', Auth.hasRole('sdr')),
+  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
   refund: Auth.policy(
     'order:refund',
-    (actor) => Schema.is(User)(actor) && Auth.hasRole('admin')(actor),
+    // `refine` is Forbidden for anything but a User; then the role.
+    Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
   ),
 };
 ```
 
-- A **role check** is a predicate over the actor: `Auth.policy(name, (actor) => boolean)`.
+- A **role check** gives `Auth.policy` an `Effect<boolean>`: `Auth.currentActor.hasRole('admin')`.
+  `Auth.policy` also takes a plain predicate over the actor, `(actor) => boolean`.
 - An **ownership check** needs data, so it is an effect: `Auth.policyEffect(name, (actor) =>
 Effect<boolean>)`. It may use services (here `Orders`, your repository) and fail.
   `OrderPolicy.readOwn(id)` is an `Effect<void, Forbidden, CurrentActor | Orders>`: its error and
   requirements are inferred.
-- `refund` shows a check on the kind of actor: an assistant acting for an admin holds the admin's
-  roles, but may not refund.
+- `refund` also checks the kind of actor: `Auth.refine(User)` is Forbidden for an assistant, which
+  holds the roles of the admin it acts for but may not refund.
 
 Each named policy runs in a `Policy.<name>` span annotated `policy.decision = allow | deny | error`.
 
