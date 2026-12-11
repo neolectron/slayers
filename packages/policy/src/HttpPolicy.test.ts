@@ -12,12 +12,12 @@ import * as HttpPolicy from './HttpPolicy.ts';
 import * as Policy from './Policy.ts';
 
 const Actor = Schema.TaggedStruct('User', { id: Schema.String });
-const Auth = Policy.make({ actor: Actor, key: '@slayers/policy/test/HttpAuth' });
-const readDocuments = Auth.policy('document:read', (actor) => actor.id === 'alice');
+const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/HttpAuth' });
+const readDocuments = Access.policy('document:read', (actor) => actor.id === 'alice');
 
 class Authenticated extends HttpApiMiddleware.Service<
   Authenticated,
-  { provides: typeof Auth.CurrentActor.Identifier }
+  { provides: typeof Access.CurrentActor.Identifier }
 >()('@slayers/policy/test/Authenticated') {}
 
 const Api = HttpApi.make('test')
@@ -51,14 +51,14 @@ const handler = HttpRouter.toWebHandler(
       ),
       HttpApiBuilder.group(Api, 'documents', (handlers) =>
         handlers
-          .handle('list', () => Effect.succeed('documents').pipe(Auth.withPolicy(readDocuments)))
+          .handle('list', () => Effect.succeed('documents').pipe(Access.withPolicy(readDocuments)))
           .handle('leak', () => Effect.succeed('documents')),
       ),
     ]),
     Layer.provide([
       HttpPolicy.layer,
       Layer.succeed(Authenticated)((httpEffect) =>
-        httpEffect.pipe(Auth.provide(Actor.make({ id: 'alice' }))),
+        httpEffect.pipe(Access.provide(Actor.make({ id: 'alice' }))),
       ),
       HttpServer.layerServices,
     ]),

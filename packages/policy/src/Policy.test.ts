@@ -6,7 +6,7 @@ const User = Schema.TaggedStruct('User', { id: Schema.String, admin: Schema.Bool
 const Robot = Schema.TaggedStruct('Robot', { name: Schema.String });
 const Actor = Schema.Union([User, Robot]);
 
-const Auth = Policy.make({ actor: Actor, key: '@slayers/policy/test/Auth' });
+const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/Access' });
 
 const alice = User.make({ id: 'alice', admin: false });
 const admin = User.make({ id: 'root', admin: true });
@@ -26,30 +26,30 @@ class DocumentNotFound extends Data.TaggedError('DocumentNotFound')<{
 }> {}
 
 const DocumentPolicy = {
-  manage: Auth.policy('document:manage', (actor) => actor._tag === 'User'),
+  manage: Access.policy('document:manage', (actor) => actor._tag === 'User'),
   edit: (documentId: string) =>
-    Auth.policyEffect('document:edit', (actor) =>
+    Access.policyEffect('document:edit', (actor) =>
       Effect.map(
         Documents.use((documents) => documents.ownerOf(documentId)),
         (owner) => actor._tag === 'User' && actor.id === owner,
       ),
     ),
-  administer: Auth.policy('document:administer', (actor) => actor._tag === 'User' && actor.admin),
+  administer: Access.policy('document:administer', (actor) => actor._tag === 'User' && actor.admin),
 };
 
 const editDocument = Effect.fn('editDocument')(function* (documentId: string) {
   yield* DocumentPolicy.edit(documentId).pipe(
-    Auth.denyAs(() => new DocumentNotFound({ documentId })),
+    Access.denyAs(() => new DocumentNotFound({ documentId })),
   );
   return `edited ${documentId}`;
-}, Auth.withPolicy(DocumentPolicy.manage));
+}, Access.withPolicy(DocumentPolicy.manage));
 
 describe('Policy', () => {
   it.effect('allows what a policy allows and forbids the rest', () =>
     Effect.gen(function* () {
-      const managed = yield* DocumentPolicy.manage.pipe(Auth.provide(alice), Effect.exit);
+      const managed = yield* DocumentPolicy.manage.pipe(Access.provide(alice), Effect.exit);
       assert.isTrue(Exit.isSuccess(managed));
-      const denied = yield* DocumentPolicy.manage.pipe(Auth.provide(robot), Effect.flip);
+      const denied = yield* DocumentPolicy.manage.pipe(Access.provide(robot), Effect.flip);
       assert.instanceOf(denied, Policy.Forbidden);
     }),
   );
@@ -58,17 +58,17 @@ describe('Policy', () => {
     'denies a resource owned by another actor, as not found when the use case says so',
     () =>
       Effect.gen(function* () {
-        const editResult = yield* editDocument('doc-of-alice').pipe(Auth.provide(alice));
+        const editResult = yield* editDocument('doc-of-alice').pipe(Access.provide(alice));
         assert.strictEqual(editResult, 'edited doc-of-alice');
         const ownerDenied = yield* DocumentPolicy.edit('doc-of-bob').pipe(
-          Auth.provide(alice),
+          Access.provide(alice),
           Effect.flip,
         );
         assert.instanceOf(ownerDenied, Policy.Forbidden);
-        const hidden = yield* editDocument('doc-of-bob').pipe(Auth.provide(alice), Effect.flip);
+        const hidden = yield* editDocument('doc-of-bob').pipe(Access.provide(alice), Effect.flip);
         assert.instanceOf(hidden, DocumentNotFound);
         const roleDenied = yield* editDocument('doc-of-alice').pipe(
-          Auth.provide(robot),
+          Access.provide(robot),
           Effect.flip,
         );
         assert.instanceOf(roleDenied, Policy.Forbidden);
@@ -77,38 +77,29 @@ describe('Policy', () => {
 
   it.effect('falls back to the second alternative only when the first is forbidden', () =>
     Effect.gen(function* () {
-      const scope = Auth.any(
+      const scope = Access.any(
         DocumentPolicy.administer.pipe(Effect.as('all' as const)),
         DocumentPolicy.manage.pipe(Effect.as('own' as const)),
       );
-      const adminScope = yield* scope.pipe(Auth.provide(admin));
+      const adminScope = yield* scope.pipe(Access.provide(admin));
       assert.strictEqual(adminScope, 'all');
-      const aliceScope = yield* scope.pipe(Auth.provide(alice));
+      const aliceScope = yield* scope.pipe(Access.provide(alice));
       assert.strictEqual(aliceScope, 'own');
-      const failure = yield* Auth.any(
+      const failure = yield* Access.any(
         Effect.fail(new DocumentNotFound({ documentId: 'x' })),
         DocumentPolicy.manage,
-      ).pipe(Auth.provide(alice), Effect.flip);
+      ).pipe(Access.provide(alice), Effect.flip);
       assert.instanceOf(failure, DocumentNotFound);
     }),
   );
 
   it.effect('inverts a policy with not', () =>
     Effect.gen(function* () {
-      const notAdmin = Auth.not(DocumentPolicy.administer);
-      const aliceCheck = yield* notAdmin.pipe(Auth.provide(alice), Effect.exit);
+      const notAdmin = Access.not(DocumentPolicy.administer);
+      const aliceCheck = yield* notAdmin.pipe(Access.provide(alice), Effect.exit);
       assert.isTrue(Exit.isSuccess(aliceCheck));
-      const adminError = yield* notAdmin.pipe(Auth.provide(admin), Effect.flip);
+      const adminError = yield* notAdmin.pipe(Access.provide(admin), Effect.flip);
       assert.instanceOf(adminError, Policy.Forbidden);
-    }),
-  );
-
-  it.effect('narrows the current actor to one member of the actor schema', () =>
-    Effect.gen(function* () {
-      const user = yield* Auth.refine(User).pipe(Auth.provide(alice));
-      assert.strictEqual(user.id, 'alice');
-      const refineError = yield* Auth.refine(User).pipe(Auth.provide(robot), Effect.flip);
-      assert.instanceOf(refineError, Policy.Forbidden);
     }),
   );
 
@@ -116,7 +107,7 @@ describe('Policy', () => {
     Effect.gen(function* () {
       const audited = yield* Policy.audit(
         Effect.tap(Policy.audit(DocumentPolicy.manage), () => DocumentPolicy.manage),
-      ).pipe(Auth.provide(alice));
+      ).pipe(Access.provide(alice));
       assert.deepStrictEqual(audited.policies, ['document:manage', 'document:manage']);
       assert.deepStrictEqual(audited.value.policies, ['document:manage']);
 
@@ -128,15 +119,15 @@ describe('Policy', () => {
       assert.include(String(unchecked), 'documents.list completed without evaluating any policy');
 
       const listed = yield* Effect.succeed('data').pipe(
-        Auth.withPolicy(DocumentPolicy.manage),
+        Access.withPolicy(DocumentPolicy.manage),
         Policy.enforce('documents.list'),
-        Auth.provide(alice),
+        Access.provide(alice),
       );
       assert.strictEqual(listed, 'data');
       const denied = yield* Effect.succeed('data').pipe(
-        Auth.withPolicy(DocumentPolicy.manage),
+        Access.withPolicy(DocumentPolicy.manage),
         Policy.enforce('documents.list'),
-        Auth.provide(robot),
+        Access.provide(robot),
         Effect.flip,
       );
       assert.instanceOf(denied, Policy.Forbidden);
@@ -154,14 +145,14 @@ describe('Policy', () => {
         },
       });
       const run = <A, E>(
-        effect: Effect.Effect<A, E, Context.Service.Identifier<typeof Auth.CurrentActor>>,
+        effect: Effect.Effect<A, E, Context.Service.Identifier<typeof Access.CurrentActor>>,
         actor: typeof Actor.Type,
-      ) => effect.pipe(Auth.provide(actor), Effect.exit, Effect.withTracer(tracer));
+      ) => effect.pipe(Access.provide(actor), Effect.exit, Effect.withTracer(tracer));
 
       yield* run(DocumentPolicy.manage, alice);
       yield* run(DocumentPolicy.manage, robot);
-      yield* run(Auth.any(DocumentPolicy.administer, DocumentPolicy.manage), alice);
-      yield* run(Auth.any(Effect.die('database unavailable'), DocumentPolicy.manage), alice);
+      yield* run(Access.any(DocumentPolicy.administer, DocumentPolicy.manage), alice);
+      yield* run(Access.any(Effect.die('database unavailable'), DocumentPolicy.manage), alice);
 
       assert.deepStrictEqual(
         spans.map((span) => ({

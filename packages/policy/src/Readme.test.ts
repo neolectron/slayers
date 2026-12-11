@@ -1,7 +1,7 @@
 // The READMEs' examples, so the documented code stays true. The READMEs leave the helpers of the
 // "Your code" section undefined: they stand for your own database calls.
 import { assert, describe, it } from '@effect/vitest';
-import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Schema } from 'effect';
 import * as Policy from './Policy.ts';
 
 // --- Your code: where roles and orders are stored -----------------------------------------------
@@ -40,22 +40,30 @@ const OrderService = {
 
 // --- Actors --------------------------------------------------------------------------------------
 
-const User = Schema.TaggedStruct('User', { id: Schema.String });
-const Agent = Schema.TaggedStruct('Agent', { runId: Schema.String, onBehalfOf: User });
-const System = Schema.TaggedStruct('System', { process: Schema.String });
-const Actor = Schema.Union([User, Agent, System]);
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const AgentActor = Schema.Struct({
+  actorType: Schema.Literal('agent'),
+  runId: Schema.String,
+  onBehalfOf: UserActor,
+});
+const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
+const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 
 /** The user an actor is or acts for; a system process acts for nobody. */
-const userIdOf = (actor: typeof Actor.Type) =>
-  Match.valueTags(actor, {
-    User: (user) => user.id,
-    Agent: (agent) => agent.onBehalfOf.id,
-    System: () => undefined,
-  });
+const userIdOf = (actor: typeof Actor.Type) => {
+  switch (actor.actorType) {
+    case 'user':
+      return actor.id;
+    case 'agent':
+      return actor.onBehalfOf.id;
+    case 'system':
+      return undefined;
+  }
+};
 
-const Auth = Policy.make({
+const Access = Policy.make({
   actor: Actor,
-  key: 'my-app/Auth',
+  key: 'my-app/Access',
   userId: userIdOf,
   roles: listRolesOf,
 });
@@ -64,26 +72,30 @@ const Auth = Policy.make({
 
 const OrderPolicy = {
   /** Any order: a role. */
-  read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
+  read: Access.policy('order:read', Access.currentActor.hasRole('admin')),
   /** One's own order: compares the order's owner with the current user. */
   readOwn: (orderId: string) =>
-    Auth.policy(
+    Access.policy(
       'order:read-own',
       Effect.gen(function* () {
         const owner = yield* OrderService.ownerOf(orderId);
-        const userId = yield* Auth.currentActor.userId;
+        const userId = yield* Access.currentActor.userId;
         return owner === userId;
       }),
     ),
   /** Listing every order: a role. */
-  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  list: Access.policy('order:list', Access.currentActor.hasRole('admin')),
   /** Listing one's own orders: a role; the use case passes the current user to the query. */
-  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
+  listOwn: Access.policy('order:list-own', Access.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
-  refund: Auth.policy(
+  refund: Access.policy(
     'order:refund',
-    // `refine` is Forbidden for anything but a User; then the role.
-    Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
+    Effect.gen(function* () {
+      const actor = yield* Access.currentActor;
+      // An assistant acting for an admin holds the admin's roles, but may not refund.
+      if (actor.actorType !== 'user') return false;
+      return yield* Access.currentActor.hasRole('admin');
+    }),
   ),
 };
 
@@ -93,19 +105,19 @@ class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
   // Any order with `order:read`, else one's own with `order:read-own`.
-  yield* Auth.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  yield* Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
     // Someone else's order answers like a missing one, so order ids don't leak.
-    Auth.denyAs(() => new OrderNotFound({ orderId })),
+    Access.denyAs(() => new OrderNotFound({ orderId })),
   );
   return yield* OrderService.find(orderId);
 });
 
 const listOrders = Effect.fn('Orders.list')(function* () {
   // Every order with `order:list`, else one's own with `order:list-own`, else Forbidden.
-  return yield* Auth.any(
+  return yield* Access.any(
     OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
     OrderPolicy.listOwn.pipe(
-      Effect.andThen(Auth.currentActor.userId),
+      Effect.andThen(Access.currentActor.userId),
       Effect.andThen((userId) => OrderService.listOwn(userId)),
     ),
   );
@@ -121,12 +133,12 @@ const StorageTest = Layer.succeed(Storage)({
   ],
 });
 
-const admin = User.make({ id: 'ada' });
-const sam = User.make({ id: 'sam' });
-const kim = User.make({ id: 'kim' });
-const agentForSam = Agent.make({ runId: 'run-1', onBehalfOf: sam });
-const agentForAdmin = Agent.make({ runId: 'run-2', onBehalfOf: admin });
-const cron = System.make({ process: 'cron' });
+const admin = UserActor.make({ actorType: 'user', id: 'ada' });
+const sam = UserActor.make({ actorType: 'user', id: 'sam' });
+const kim = UserActor.make({ actorType: 'user', id: 'kim' });
+const agentForSam = AgentActor.make({ actorType: 'agent', runId: 'run-1', onBehalfOf: sam });
+const agentForAdmin = AgentActor.make({ actorType: 'agent', runId: 'run-2', onBehalfOf: admin });
+const cron = SystemActor.make({ actorType: 'system', process: 'cron' });
 
 const orForbidden = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.catchIf(effect, Schema.is(Policy.Forbidden), () => Effect.succeed('forbidden' as const));
@@ -135,25 +147,25 @@ describe('README policies', () => {
   it.effect('currentActor: hasRole and userId, typed from make', () =>
     Effect.gen(function* () {
       // @ts-expect-error 'owner' is not a role of this application
-      void Auth.currentActor.hasRole('owner');
+      void Access.currentActor.hasRole('owner');
       const Bare = Policy.make({ actor: Actor, key: 'my-app/Bare' });
       // @ts-expect-error without `roles`, an application has no roles to check
       void Bare.currentActor.hasRole('admin');
 
       const isAdmin = yield* Effect.forEach([admin, agentForAdmin, sam, cron], (actor) =>
-        Auth.currentActor.hasRole('admin').pipe(Auth.provide(actor)),
+        Access.currentActor.hasRole('admin').pipe(Access.provide(actor)),
       );
       assert.deepStrictEqual(isAdmin, [true, true, false, false]);
 
       const userIds = yield* Effect.forEach([sam, agentForSam, cron], (actor) =>
-        orForbidden(Auth.currentActor.userId).pipe(Auth.provide(actor)),
+        orForbidden(Access.currentActor.userId).pipe(Access.provide(actor)),
       );
       assert.deepStrictEqual(userIds, ['sam', 'sam', 'forbidden']);
       const bare = yield* orForbidden(Bare.currentActor.userId).pipe(Bare.provide(sam));
       assert.strictEqual(bare, 'forbidden');
 
       // `currentActor` is still the actor itself.
-      assert.deepStrictEqual(yield* Auth.currentActor.pipe(Auth.provide(sam)), sam);
+      assert.deepStrictEqual(yield* Access.currentActor.pipe(Access.provide(sam)), sam);
     }).pipe(Effect.provide(StorageTest)),
   );
 
@@ -178,7 +190,7 @@ describe('README policies', () => {
         getOrder(orderId).pipe(
           Effect.map((order) => order?.id),
           Effect.catchTag('OrderNotFound', () => Effect.succeed('not found')),
-          Auth.provide(actor),
+          Access.provide(actor),
         );
       const answers = yield* Effect.all([
         get(admin, 'order-2'),
@@ -205,7 +217,7 @@ describe('README policies', () => {
         listOrders().pipe(
           Effect.map((found) => found.map((order) => order.id)),
           orForbidden,
-          Auth.provide(actor),
+          Access.provide(actor),
         );
       const answers = yield* Effect.forEach([admin, sam, agentForSam, kim, cron], list);
       assert.deepStrictEqual(answers, [
@@ -221,7 +233,9 @@ describe('README policies', () => {
   it.effect('refund: an admin in person, not an agent acting for one', () =>
     Effect.gen(function* () {
       const answers = yield* Effect.forEach([admin, agentForAdmin], (actor) =>
-        orForbidden(OrderPolicy.refund.pipe(Effect.as('allow' as const))).pipe(Auth.provide(actor)),
+        orForbidden(OrderPolicy.refund.pipe(Effect.as('allow' as const))).pipe(
+          Access.provide(actor),
+        ),
       );
       assert.deepStrictEqual(answers, ['allow', 'forbidden']);
     }).pipe(Effect.provide(StorageTest)),

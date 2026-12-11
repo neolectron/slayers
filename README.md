@@ -152,69 +152,73 @@ can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 ## policy
 
 ```ts
-// auth.ts: once per app
+// access.ts: once per app
 import * as Policy from '@slayers/policy';
 
-export const Auth = Policy.make({
+export const Access = Policy.make({
   actor: Actor, // your Schema of users, agents…
-  key: 'app/Auth',
-  userId: (actor) => actor.id, // the user it is or acts for: Auth.currentActor.userId
-  roles: (actor) => listRolesOf(actor), // your query, typed into Auth.currentActor.hasRole
+  key: 'app/Access',
+  userId: (actor) => actor.id, // the user it is or acts for: Access.currentActor.userId
+  roles: (actor) => listRolesOf(actor), // your query, typed into Access.currentActor.hasRole
 });
 ```
 
 ```ts
 // order.policy.ts: the permissions of one domain, a plain object of policies
-import { Auth } from './auth.ts';
+import { Access } from './access.ts';
 
 export const OrderPolicy = {
   /** Any order: a role. */
-  read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
+  read: Access.policy('order:read', Access.currentActor.hasRole('admin')),
   /** One's own order: compares the order's owner with the current user. */
   readOwn: (orderId: string) =>
-    Auth.policy(
+    Access.policy(
       'order:read-own',
       Effect.gen(function* () {
         const owner = yield* OrderService.ownerOf(orderId);
-        const userId = yield* Auth.currentActor.userId;
+        const userId = yield* Access.currentActor.userId;
         return owner === userId;
       }),
     ),
   /** Listing every order: a role. */
-  list: Auth.policy('order:list', Auth.currentActor.hasRole('admin')),
+  list: Access.policy('order:list', Access.currentActor.hasRole('admin')),
   /** Listing one's own orders: a role; the use case passes the current user to the query. */
-  listOwn: Auth.policy('order:list-own', Auth.currentActor.hasRole('sdr')),
+  listOwn: Access.policy('order:list-own', Access.currentActor.hasRole('sdr')),
   /** An admin, in person: not an assistant acting for one. */
-  refund: Auth.policy(
+  refund: Access.policy(
     'order:refund',
-    // `refine` is Forbidden for anything but a User; then the role.
-    Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
+    Effect.gen(function* () {
+      const actor = yield* Access.currentActor;
+      // An assistant acting for an admin holds the admin's roles, but may not refund.
+      if (actor.actorType !== 'user') return false;
+      return yield* Access.currentActor.hasRole('admin');
+    }),
   ),
 };
 ```
 
 ```ts
 // orders.usecases.ts: import the policies and yield* them like any effect
-import { Auth } from './auth.ts';
+import { Access } from './access.ts';
 import { OrderPolicy } from './order.policy.ts';
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
   // Any order with `order:read`, else one's own with `order:read-own`.
-  yield* Auth.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  yield* Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
     // Someone else's order answers like a missing one, so order ids don't leak.
-    Auth.denyAs(() => new OrderNotFound({ orderId })),
+    Access.denyAs(() => new OrderNotFound({ orderId })),
   );
   return yield* OrderService.find(orderId);
 });
 
 const listOrders = Effect.fn('Orders.list')(function* () {
   // Every order with `order:list`, else one's own with `order:list-own`, else Forbidden.
-  return yield* Auth.any(
+  return yield* Access.any(
     OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
     OrderPolicy.listOwn.pipe(
-      Effect.andThen(Auth.currentActor.userId),
+      Effect.andThen(Access.currentActor.userId),
       Effect.andThen((userId) => OrderService.listOwn(userId)),
     ),
   );
@@ -225,7 +229,7 @@ const listOrders = Effect.fn('Orders.list')(function* () {
 whose requirements, such as the current actor or `OrderService`, show up in the use case's type.
 So you import it, and `yield*` the policy itself. `listRolesOf` and `OrderService` stand for your
 own data access ([full example](packages/policy/README.md)). Everything a use case needs is on
-`Auth`.
+`Access`.
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and

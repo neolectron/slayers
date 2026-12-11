@@ -136,8 +136,8 @@ export const enforce =
     );
 
 /**
- * `Auth.policy(name, allows)`: allows the current actor when `allows` holds. `allows` is a
- * predicate over the actor, or an `Effect<boolean>` such as `Auth.currentActor.hasRole('admin')`.
+ * `Access.policy(name, allows)`: allows the current actor when `allows` holds. `allows` is a
+ * predicate over the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
  */
 export interface PolicyConstructor<Actor, Current> {
   (name: string, allows: (actor: Actor) => boolean): Effect.Effect<void, Forbidden, Current>;
@@ -158,10 +158,10 @@ declare const CurrentActorTypeId: unique symbol;
  * current actor service, ways to provide and narrow it, and named policies over it.
  *
  * `roles` says where an actor's roles come from: read off the actor, or an effect that loads them
- * (from your database…). `Auth.currentActor.hasRole` is then typed with them, and requires what
+ * (from your database…). `Access.currentActor.hasRole` is then typed with them, and requires what
  * that effect requires. Without it, an application has no roles and `hasRole` takes none.
  *
- * `userId` says which user an actor is or acts for: `Auth.currentActor.userId` is then that id,
+ * `userId` says which user an actor is or acts for: `Access.currentActor.userId` is then that id,
  * or `Forbidden` for an actor that acts for no user (a system process). Without it, `userId` is
  * always `Forbidden`.
  */
@@ -208,9 +208,9 @@ export const make = <
     CurrentActor,
     /**
      * The actor the current effect runs as, and what `make` knows about it:
-     * - `yield* Auth.currentActor.hasRole('admin')`: whether it holds one of these roles, read with
+     * - `yield* Access.currentActor.hasRole('admin')`: whether it holds one of these roles, read with
      *   `make`'s `roles` and typed from them;
-     * - `yield* Auth.currentActor.userId`: the user it is or acts for, read with `make`'s `userId`,
+     * - `yield* Access.currentActor.userId`: the user it is or acts for, read with `make`'s `userId`,
      *   or `Forbidden` when it acts for none.
      */
     currentActor: Object.assign(
@@ -233,15 +233,9 @@ export const make = <
       (actor: S['Type']) =>
       <A, E, R>(self: Effect.Effect<A, E, R>) =>
         Effect.provideService(self, CurrentActor, actor),
-    /** The current actor when it decodes with `member`; Forbidden otherwise. Not a policy. */
-    refine: <M extends Schema.Top>(member: M) =>
-      Effect.flatMap(CurrentActor, (actor) => {
-        const isMember = Schema.is(member);
-        return isMember(actor) ? Effect.succeed(actor) : Effect.fail(forbidden);
-      }),
     /**
      * The policy `name`: allows the current actor when `allows` holds. `allows` is a predicate over
-     * the actor, or an `Effect<boolean>` such as `Auth.currentActor.hasRole('admin')`.
+     * the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
      */
     policy: policy as unknown as PolicyConstructor<S['Type'], CurrentActor<S['Type']>>,
     /** The policy `name`: allows the current actor when the effect `allows` returns for it succeeds with true. */

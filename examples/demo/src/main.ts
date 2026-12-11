@@ -19,7 +19,7 @@ import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
 import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
-import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Schema } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { Kysely, PGliteDialect } from 'kysely';
 
@@ -47,9 +47,13 @@ class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>(
 
 // --- Authorization: actors and policies --------------------------------------------------------
 
-const User = Schema.TaggedStruct('User', { id: Schema.String });
-const Anonymous = Schema.TaggedStruct('Anonymous', {});
-const Auth = Policy.make({ actor: Schema.Union([User, Anonymous]), key: 'demo/Auth' });
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const AnonymousActor = Schema.Struct({ actorType: Schema.Literal('anonymous') });
+const Access = Policy.make({
+  actor: Schema.Union([UserActor, AnonymousActor]),
+  key: 'demo/Access',
+  userId: (actor) => (actor.actorType === 'user' ? actor.id : undefined),
+});
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly id: number }> {}
 
@@ -64,15 +68,17 @@ const ownerOf = (id: number) =>
   ).pipe(Effect.map((row) => row?.owner));
 
 const OrderPolicy = {
-  /** A role check: a plain predicate over the actor. */
-  signedIn: Auth.policy('order:list', Schema.is(User)),
-  /** An ownership check: it reads the database, so it is an effect that requires `Database`. */
+  /** Signed in: a plain predicate over the actor. */
+  signedIn: Access.policy('order:list', (actor) => actor.actorType === 'user'),
+  /** One's own order: it reads the database, so it is an effect that requires `Database`. */
   read: (id: number) =>
-    Auth.policyEffect('order:read', (actor) =>
-      Match.value(actor).pipe(
-        Match.tag('User', (user) => ownerOf(id).pipe(Effect.map((owner) => owner === user.id))),
-        Match.orElse(() => Effect.succeed(false)),
-      ),
+    Access.policy(
+      'order:read',
+      Effect.gen(function* () {
+        const owner = yield* ownerOf(id);
+        const userId = yield* Access.currentActor.userId;
+        return owner === userId;
+      }),
     ),
 };
 
@@ -81,7 +87,7 @@ const OrderPolicy = {
 const getOrder = Effect.fn('Orders.get')(function* (id: number) {
   const db = yield* Database;
   // Someone else's order answers exactly like a missing one, so order ids don't leak.
-  yield* OrderPolicy.read(id).pipe(Auth.denyAs(() => new OrderNotFound({ id })));
+  yield* OrderPolicy.read(id).pipe(Access.denyAs(() => new OrderNotFound({ id })));
   yield* Effect.logDebug('loading order').pipe(Effect.annotateLogs({ 'order.id': id }));
   const order = yield* db
     .selectFrom('orders')
@@ -90,13 +96,15 @@ const getOrder = Effect.fn('Orders.get')(function* (id: number) {
     .$call(db.executeTakeFirstOrDie);
   yield* Effect.logInfo(`served ${order.item}`);
   return order;
-}, Auth.withPolicy(OrderPolicy.signedIn));
+}, Access.withPolicy(OrderPolicy.signedIn));
 
 // --- HTTP --------------------------------------------------------------------------------------
 
 const currentUser = Effect.map(HttpServerRequest.HttpServerRequest, (request) => {
   const id = request.headers['x-user'];
-  return id === undefined ? Anonymous.make({}) : User.make({ id });
+  return id === undefined
+    ? AnonymousActor.make({ actorType: 'anonymous' })
+    : UserActor.make({ actorType: 'user', id });
 });
 
 const Routes = Layer.mergeAll(
@@ -108,7 +116,7 @@ const Routes = Layer.mergeAll(
         Schema.Struct({ id: Schema.FiniteFromString }),
       );
       const actor = yield* currentUser;
-      const order = yield* getOrder(id).pipe(Auth.provide(actor));
+      const order = yield* getOrder(id).pipe(Access.provide(actor));
       return HttpServerResponse.jsonUnsafe(order);
     }).pipe(
       Effect.catchTags({
