@@ -17,6 +17,7 @@ it is or acts for (`userId`), and its roles (`roles`, a plain function or an eff
 them). `listRolesOf` stands for your own query, here an `Effect<ReadonlyArray<'admin' | 'sdr'>>`.
 
 ```ts
+// auth.ts
 import { Effect, Match, Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
@@ -33,7 +34,7 @@ const userIdOf = (actor: typeof Actor.Type) =>
     System: () => undefined,
   });
 
-const Auth = Policy.make({
+export const Auth = Policy.make({
   actor: Actor,
   key: 'my-app/Auth',
   userId: userIdOf,
@@ -73,7 +74,10 @@ and keep "every" and "own" apart: `order:read` and `order:read-own` are two thin
 separately. `OrderService` stands for your own data access.
 
 ```ts
-const OrderPolicy = {
+// order.policy.ts
+import { Auth } from './auth.ts';
+
+export const OrderPolicy = {
   /** Any order: a role. */
   read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
   /** One's own order: compares the order's owner with the current user. */
@@ -122,6 +126,10 @@ the check is the authorization, as `refund` does.
 it; denied alternatives do not mark the trace as failed).
 
 ```ts
+// orders.usecases.ts
+import { Auth } from './auth.ts';
+import { OrderPolicy } from './order.policy.ts';
+
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {

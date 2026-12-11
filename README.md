@@ -152,16 +152,22 @@ can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 ## policy
 
 ```ts
+// auth.ts: once per app
 import * as Policy from '@slayers/policy';
 
-const Auth = Policy.make({
+export const Auth = Policy.make({
   actor: Actor, // your Schema of users, agents…
   key: 'app/Auth',
   userId: (actor) => actor.id, // the user it is or acts for: Auth.currentActor.userId
   roles: (actor) => listRolesOf(actor), // your query, typed into Auth.currentActor.hasRole
 });
+```
 
-const OrderPolicy = {
+```ts
+// order.policy.ts: the permissions of one domain, a plain object of policies
+import { Auth } from './auth.ts';
+
+export const OrderPolicy = {
   /** Any order: a role. */
   read: Auth.policy('order:read', Auth.currentActor.hasRole('admin')),
   /** One's own order: compares the order's owner with the current user. */
@@ -185,6 +191,12 @@ const OrderPolicy = {
     Auth.refine(User).pipe(Effect.andThen(Auth.currentActor.hasRole('admin'))),
   ),
 };
+```
+
+```ts
+// orders.usecases.ts: import the policies and yield* them like any effect
+import { Auth } from './auth.ts';
+import { OrderPolicy } from './order.policy.ts';
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
@@ -209,8 +221,11 @@ const listOrders = Effect.fn('Orders.list')(function* () {
 });
 ```
 
-`listRolesOf` and `OrderService` stand for your own data access
-([full example](packages/policy/README.md)). Everything a use case needs is on `Auth`.
+`OrderPolicy` is not a service: each entry is already an effect (`Effect<void, Forbidden, …>`)
+whose requirements, such as the current actor or `OrderService`, show up in the use case's type.
+So you import it, and `yield*` the policy itself. `listRolesOf` and `OrderService` stand for your
+own data access ([full example](packages/policy/README.md)). Everything a use case needs is on
+`Auth`.
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and
