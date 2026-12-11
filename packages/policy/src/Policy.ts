@@ -157,20 +157,32 @@ declare const CurrentActorTypeId: unique symbol;
  * Creates the authorization toolkit of an application whose actors decode with `actor`: the
  * current actor service, ways to provide and narrow it, and named policies over it.
  *
- * `roles` says where an actor's roles are: `Auth.currentActor.hasRole` is then typed with them.
- * Without it, an application has no roles and `hasRole` takes none.
+ * `roles` says where an actor's roles come from: read off the actor, or an effect that loads them
+ * (from your database…). `Auth.currentActor.hasRole` is then typed with them, and requires what
+ * that effect requires. Without it, an application has no roles and `hasRole` takes none.
  */
-export const make = <S extends Schema.Top, Role extends string = never>(options: {
+export const make = <
+  S extends Schema.Top,
+  Role extends string = never,
+  RolesError = never,
+  RolesRequirements = never,
+>(options: {
   readonly actor: S;
   readonly key: string;
-  readonly roles?: (actor: S['Type']) => ReadonlyArray<Role>;
+  readonly roles?: (
+    actor: S['Type'],
+  ) => ReadonlyArray<Role> | Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements>;
 }) => {
   const CurrentActor = Context.Service<CurrentActor<S['Type']>, S['Type']>(
     `${options.key}/CurrentActor`,
   );
 
-  const holds = (actor: S['Type'], roles: ReadonlyArray<Role>) =>
-    options.roles?.(actor).some((role) => roles.includes(role)) ?? false;
+  const rolesOf = (
+    actor: S['Type'],
+  ): Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements> => {
+    const roles = options.roles?.(actor) ?? [];
+    return Effect.isEffect(roles) ? roles : Effect.succeed(roles);
+  };
 
   // Typed by `PolicyConstructor`; inside, both forms are an effect of unknowns.
   const policy = (
@@ -198,8 +210,10 @@ export const make = <S extends Schema.Top, Role extends string = never>(options:
       {
         hasRole: (
           ...roles: ReadonlyArray<Role>
-        ): Effect.Effect<boolean, never, CurrentActor<S['Type']>> =>
-          Effect.map(CurrentActor, (actor) => holds(actor, roles)),
+        ): Effect.Effect<boolean, RolesError, CurrentActor<S['Type']> | RolesRequirements> =>
+          Effect.flatMap(CurrentActor, (actor) =>
+            Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
+          ),
       },
     ),
     /** Runs `self` as `actor`. */
