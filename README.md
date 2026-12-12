@@ -49,7 +49,7 @@ The dashboard is an `effect/ui` app that the server hands to the browser as plai
 
 ## Effect-kysely (a nice querybuilder)
 
-A kysely adapter for Effect that supports transactions, rollbacks, and doesn't use monkeypatching to get around kysely own builder pattern.
+A kysely adapter for Effect that supports transactions, rollbacks, and doesn't patch Kysely's builders.
 
 **Usage**
 
@@ -178,11 +178,13 @@ export const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
 });
 ```
 
-**5. Impersonate.** Where a request comes in, provide the actor it runs as:
+**5. Provide your actor:** and get a type error if you forget. No more missed unprotected routes
 
 ```ts
 // In your HTTP handler, with the actor your authentication decoded from the request:
-const order = yield * getOrder(orderId).pipe(Access.provide(actor));
+Effect.gen(function* () {
+  const order = yield* getOrder(orderId).pipe(Access.provide(actor));
+});
 ```
 
 A policy's requirements (the current actor,`OrderService`…) show up in the type of the Effect that yields it, so a missing one is a type error. [More](packages/policy/README.md)
