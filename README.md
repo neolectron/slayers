@@ -7,12 +7,12 @@ Small focused packages for [Effect](https://effect.website). Each one is a servi
 | Package                                            | What you get                                                                                                          |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, quiet HTTP error logging, and a CLI that maps your services. |
-|
 | [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                    |
 | [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                |
-| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                        
+| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                        |
 
 ## Effect-debug
+
 Help you and your agent observe and **debug Effect apps while building**.
 
 **A single line change**, and see what happens in your Effect app without running any containers to the side.
@@ -62,7 +62,7 @@ class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>(
 
 const insertOrder = Effect.fn('Orders.insert')(function* (order: NewOrder) {
   const db = yield* Database;
-  yield* db.insertInto('orders').values(order).$call(db.execute)); 
+  yield* db.insertInto('orders').values(order).$call(db.execute);
 });
 ```
 
@@ -90,6 +90,7 @@ const placeOrder = (order: NewOrder) =>
     }).pipe(db.transaction); // Also clears the Transaction flag if any
   });
 ```
+
 A transaction inside a transaction becomes a savepoint. Functions that are only correct inside a transaction (`FOR UPDATE`, advisory locks) can say so with `EffectKysely.requireTransaction`, and
 calling them outside one is a type error. PostgreSQL errors become `SqlError`s with a reason you can match, like `UniqueViolation`. [More](packages/effect-kysely/README.md).
 
@@ -100,40 +101,31 @@ calling them outside one is a type error. PostgreSQL errors become `SqlError`s w
 - You can enforce each routes to have a policy.
 - Dynamically fetch for owner of ressources to check their permissions.
 - Bring your own Actors to check who's acting on a ressource
-- 
 
-**1. Who can act.** Describe your actors with a Schema.
+**1. Who can act.** Describe your actors with a Schema. Any field you add is yours, and policies read it, typed.
 
 ```ts
 // access.ts
-import { Match, Schema } from 'effect';
+import { Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
-const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), userId: Schema.String });
 const AgentActor = Schema.Struct({
   actorType: Schema.Literal('agent'),
   runId: Schema.String,
-  onBehalfOf: UserActor,
+  userId: Schema.String, // the user it acts for
 });
 const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 ```
 
-**2. Your app's `Access`.** Give `Policy.make` the actor schema, the user each kind of actor is or acts for, and where its roles come from.
+**2. Your app's `Access`.** Give `Policy.make` the actor schema and where its roles come from.
 
 ```ts
 export const Access = Policy.make({
   actor: Actor,
   key: 'app/Access',
-  // The user each kind of actor is or acts for: one handler per `actorType`.
-  userId: Match.type<typeof Actor.Type>().pipe(
-    Match.discriminatorsExhaustive('actorType')({
-      user: (user) => user.id,
-      agent: (agent) => agent.onBehalfOf.id,
-      system: () => undefined,
-    }),
-  ),
-  roles: (actor) => listRolesOf(actor) // provide an Effect that resolves the possible roles for an actor.
+  roles: (actor) => listRolesOf(actor), // provide an Effect that resolves the possible roles for an actor.
 });
 ```
 
@@ -151,9 +143,10 @@ export const OrderPolicy = {
     Access.policy(
       'order:read-own',
       Effect.gen(function* () {
+        const actor = yield* Access.currentActor; // your actor, with its own fields
+        if (actor.actorType === 'system') return false; // acts for no user
         const owner = yield* OrderService.getOwnerOf(orderId);
-        const userID = yield* Access.currentActor.userId;
-        return owner === userID; // the current actor is the owner of the order
+        return owner === actor.userId; // the current actor is the owner of the order
       }),
     ),
   /** An admin, in person: an assistant acting for one holds its roles, but may not refund. */

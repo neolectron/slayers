@@ -161,23 +161,20 @@ declare const CurrentActorTypeId: unique symbol;
  * (from your database…). `Access.currentActor.hasRole` is then typed with them, and requires what
  * that effect requires. Without it, an application has no roles and `hasRole` takes none.
  *
- * `userId` says which user an actor is or acts for: `Access.currentActor.userId` is then that id,
- * or `Forbidden` for an actor that acts for no user (a system process). Without it, `userId` is
- * always `Forbidden`.
+ * Anything else about an actor (its user id, its tenant…) is a field of your schema: read it from
+ * `yield* Access.currentActor`, typed.
  */
 export const make = <
   S extends Schema.Top,
   Role extends string = never,
   RolesError = never,
   RolesRequirements = never,
-  UserId extends string = never,
 >(options: {
   readonly actor: S;
   readonly key: string;
   readonly roles?: (
     actor: S['Type'],
   ) => ReadonlyArray<Role> | Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements>;
-  readonly userId?: (actor: S['Type']) => UserId | undefined;
 }) => {
   const CurrentActor = Context.Service<CurrentActor<S['Type']>, S['Type']>(
     `${options.key}/CurrentActor`,
@@ -207,11 +204,9 @@ export const make = <
     /** The service holding the actor a request, a tool call or a job runs as. */
     CurrentActor,
     /**
-     * The actor the current effect runs as, and what `make` knows about it:
-     * - `yield* Access.currentActor.hasRole('admin')`: whether it holds one of these roles, read with
-     *   `make`'s `roles` and typed from them;
-     * - `yield* Access.currentActor.userId`: the user it is or acts for, read with `make`'s `userId`,
-     *   or `Forbidden` when it acts for none.
+     * The actor the current effect runs as, with every field of your schema, and
+     * `yield* Access.currentActor.hasRole('admin')`: whether it holds one of these roles, read with
+     * `make`'s `roles` and typed from them.
      */
     currentActor: Object.assign(
       Effect.map(CurrentActor, (actor) => actor),
@@ -222,10 +217,6 @@ export const make = <
           Effect.flatMap(CurrentActor, (actor) =>
             Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
           ),
-        userId: Effect.flatMap(CurrentActor, (actor) => {
-          const id = options.userId?.(actor);
-          return id === undefined ? Effect.fail(forbidden) : Effect.succeed(id);
-        }) as Effect.Effect<UserId, Forbidden, CurrentActor<S['Type']>>,
       },
     ),
     /** Runs `self` as `actor`. */

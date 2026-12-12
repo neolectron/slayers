@@ -50,12 +50,11 @@ class Database extends Context.Service<Database, EffectKysely.EffectKysely<DB>>(
 
 // --- Authorization: actors and policies --------------------------------------------------------
 
-const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), userId: Schema.String });
 const AnonymousActor = Schema.Struct({ actorType: Schema.Literal('anonymous') });
 const Access = Policy.make({
   actor: Schema.Union([UserActor, AnonymousActor]),
   key: 'demo/Access',
-  userId: (actor) => (actor.actorType === 'user' ? actor.id : undefined),
 });
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly id: number }> {}
@@ -78,9 +77,9 @@ const OrderPolicy = {
     Access.policy(
       'order:read',
       Effect.gen(function* () {
-        const owner = yield* ownerOf(id);
-        const userId = yield* Access.currentActor.userId;
-        return owner === userId;
+        const actor = yield* Access.currentActor;
+        if (actor.actorType !== 'user') return false;
+        return (yield* ownerOf(id)) === actor.userId;
       }),
     ),
 };
@@ -104,10 +103,10 @@ const getOrder = Effect.fn('Orders.get')(function* (id: number) {
 // --- HTTP --------------------------------------------------------------------------------------
 
 const currentUser = Effect.map(HttpServerRequest.HttpServerRequest, (request) => {
-  const id = request.headers['x-user'];
-  return id === undefined
+  const userId = request.headers['x-user'];
+  return userId === undefined
     ? AnonymousActor.make({ actorType: 'anonymous' })
-    : UserActor.make({ actorType: 'user', id });
+    : UserActor.make({ actorType: 'user', userId });
 });
 
 const Routes = Layer.mergeAll(

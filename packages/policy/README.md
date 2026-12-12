@@ -12,65 +12,51 @@ nothing authorized. Its only (peer) dependency is `effect`.
 
 ## 1. Define your actors
 
-Any shape works. A union with a field of your own that says which kind of actor it is
-(`actorType` here) reads best: a plain `if` or `switch` on it narrows to that kind, with its
-fields, and `Match.discriminatorsExhaustive('actorType')` groups code by actor type, with a type
-error for a forgotten one. Then tell `make` two things about an actor: which user
-it is or acts for (`userId`), and its roles (`roles`, a plain function or an effect that loads
-them). `listRolesOf` stands for your own query, here an `Effect<ReadonlyArray<'admin' | 'sdr'>>`.
+Any shape works, and any field you put on an actor is yours: `yield* Access.currentActor` gives
+the actor back, typed. A union with a field that says which kind of actor it is (`actorType` here)
+reads best: a plain `if` or `switch` on it narrows to that kind, with its fields. Then tell `make`
+where an actor's roles come from (`roles`, a plain function or an effect that loads them).
+`listRolesOf` stands for your own query, here an `Effect<ReadonlyArray<'admin' | 'sdr'>>`.
 
 ```ts
 // access.ts
-import { Match, Schema } from 'effect';
+import { Schema } from 'effect';
 import * as Policy from '@slayers/policy';
 
-const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), userId: Schema.String });
 const AgentActor = Schema.Struct({
   actorType: Schema.Literal('agent'),
   runId: Schema.String,
-  onBehalfOf: UserActor,
+  userId: Schema.String, // the user it acts for
 });
 const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 
-/** The user each kind of actor is or acts for. */
-const userIdOf = Match.type<typeof Actor.Type>().pipe(
-  Match.discriminatorsExhaustive('actorType')({
-    user: (user) => user.id,
-    agent: (agent) => agent.onBehalfOf.id,
-    system: () => undefined, // a system process acts for no user
-  }),
-);
-
 export const Access = Policy.make({
   actor: Actor,
   key: 'my-app/Access',
-  userId: userIdOf,
   roles: listRolesOf,
 });
 ```
 
 On the current actor, `yield* Access.currentActor.hasRole('admin')` is then typed with your roles
-(`hasRole('owner')` is a type error here) and needs what `roles` needs, and
-`yield* Access.currentActor.userId` is the user id, or `Forbidden` for a system process. Without
-`roles`, `hasRole` takes no role; without `userId`, `userId` is always `Forbidden`. When the roles
-are on the actor, `roles: (staff) => staff.roles` works too.
+(`hasRole('owner')` is a type error here) and needs what `roles` needs. Without `roles`, `hasRole`
+takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too.
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
-| Member                                 | What it is                                                                   |
-| -------------------------------------- | ---------------------------------------------------------------------------- |
-| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`.                                        |
-| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.   |
-| `Access.currentActor.userId`           | `Effect<string, Forbidden>`: the user it is or acts for, read with `userId`. |
-| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                         |
-| `Access.policy(name, allows)`          | A named policy from an `Effect<boolean>` or a predicate over the actor.      |
-| `Access.policyEffect(name, allows)`    | A named policy from `(actor) => Effect<boolean>`.                            |
-| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                       |
-| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                              |
-| `Access.not(policy)`                   | Allows what `policy` forbids.                                                |
-| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.            |
-| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.          |
+| Member                                 | What it is                                                                 |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.     |
+| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`. |
+| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                       |
+| `Access.policy(name, allows)`          | A named policy from an `Effect<boolean>` or a predicate over the actor.    |
+| `Access.policyEffect(name, allows)`    | A named policy from `(actor) => Effect<boolean>`.                          |
+| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                     |
+| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                            |
+| `Access.not(policy)`                   | Allows what `policy` forbids.                                              |
+| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.          |
+| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.        |
 
 ## 2. Define policies
 
@@ -90,9 +76,9 @@ export const OrderPolicy = {
     Access.policy(
       'order:read-own',
       Effect.gen(function* () {
-        const owner = yield* OrderService.ownerOf(orderId);
-        const userId = yield* Access.currentActor.userId;
-        return owner === userId;
+        const actor = yield* Access.currentActor;
+        if (actor.actorType === 'system') return false; // acts for no user
+        return (yield* OrderService.ownerOf(orderId)) === actor.userId;
       }),
     ),
   /** Listing every order: a role. */
@@ -114,7 +100,7 @@ export const OrderPolicy = {
 
 - A **role check** gives `Access.policy` an `Effect<boolean>`: `Access.currentActor.hasRole('admin')`.
 - An **ownership check** is an effect that reads data: `readOwn` compares the order's owner with
-  `Access.currentActor.userId`.
+  the actor's own `userId` field. A system actor has none, and the type makes you handle it.
 - `refund` also checks the **kind of actor**: an assistant holds the roles of the admin it acts
   for, but may not refund. It is a plain `if` on the actor's own `actorType`: any field you put on
   your actors is there to test, so a rule like "agents may not do this", or one on a field only
@@ -149,15 +135,17 @@ const listOrders = Effect.fn('Orders.list')(function* () {
   return yield* Access.any(
     OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
     OrderPolicy.listOwn.pipe(
-      Effect.andThen(Access.currentActor.userId),
-      Effect.andThen((userId) => OrderService.listOwn(userId)),
+      Effect.andThen(Access.currentActor),
+      Effect.andThen((actor) =>
+        actor.actorType === 'system' ? Effect.succeed([]) : OrderService.listOwn(actor.userId),
+      ),
     ),
   );
 });
 ```
 
 A list has no single order to check, so `listOrders` picks the query with the policy that
-allowed: `listAll()` for `order:list`, `listOwn(userId)` for `order:list-own`.
+allowed: `listAll()` for `order:list`, `listOwn(actor.userId)` for `order:list-own`.
 
 **Ownership denial → not found.** When a policy proves the caller does not own a resource, a 403
 tells them the id exists. Map that denial with `Access.denyAs(() => new XNotFound(...))`, so a
@@ -206,7 +194,7 @@ Provide any actor with `Access.provide`, and a fake repository when the policy r
 it.effect('denies an order of another user', () =>
   Effect.gen(function* () {
     const denied = yield* OrderPolicy.readOwn('order-of-kim').pipe(
-      Access.provide(User.make({ id: 'sam' })),
+      Access.provide(UserActor.make({ actorType: 'user', userId: 'sam' })),
       Effect.flip,
     );
     assert.instanceOf(denied, Policy.Forbidden);

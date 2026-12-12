@@ -1,7 +1,7 @@
 // The READMEs' examples, so the documented code stays true. The READMEs leave the helpers of the
 // "Your code" section undefined: they stand for your own database calls.
 import { assert, describe, it } from '@effect/vitest';
-import { Context, Data, Effect, Layer, Match, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Schema } from 'effect';
 import * as Policy from './Policy.ts';
 
 // --- Your code: where roles and orders are stored -----------------------------------------------
@@ -23,10 +23,11 @@ class Storage extends Context.Service<
 
 /** The roles of the user an actor is or acts for. */
 const listRolesOf = (actor: typeof Actor.Type) =>
-  Effect.map(Storage, (storage): ReadonlyArray<Role> => {
-    const userId = userIdOf(actor);
-    return userId === undefined ? [] : (storage.roles[userId] ?? []);
-  });
+  Effect.map(
+    Storage,
+    (storage): ReadonlyArray<Role> =>
+      actor.actorType === 'system' ? [] : (storage.roles[actor.userId] ?? []),
+  );
 
 const OrderService = {
   ownerOf: (orderId: string) =>
@@ -40,28 +41,18 @@ const OrderService = {
 
 // --- Actors --------------------------------------------------------------------------------------
 
-const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), id: Schema.String });
+const UserActor = Schema.Struct({ actorType: Schema.Literal('user'), userId: Schema.String });
 const AgentActor = Schema.Struct({
   actorType: Schema.Literal('agent'),
   runId: Schema.String,
-  onBehalfOf: UserActor,
+  userId: Schema.String, // the user it acts for
 });
 const SystemActor = Schema.Struct({ actorType: Schema.Literal('system'), process: Schema.String });
 const Actor = Schema.Union([UserActor, AgentActor, SystemActor]);
 
-/** The user each kind of actor is or acts for. */
-const userIdOf = Match.type<typeof Actor.Type>().pipe(
-  Match.discriminatorsExhaustive('actorType')({
-    user: (user) => user.id,
-    agent: (agent) => agent.onBehalfOf.id,
-    system: () => undefined, // a system process acts for no user
-  }),
-);
-
 const Access = Policy.make({
   actor: Actor,
   key: 'my-app/Access',
-  userId: userIdOf,
   roles: listRolesOf,
 });
 
@@ -75,9 +66,9 @@ const OrderPolicy = {
     Access.policy(
       'order:read-own',
       Effect.gen(function* () {
-        const owner = yield* OrderService.ownerOf(orderId);
-        const userId = yield* Access.currentActor.userId;
-        return owner === userId;
+        const actor = yield* Access.currentActor;
+        if (actor.actorType === 'system') return false; // acts for no user
+        return (yield* OrderService.ownerOf(orderId)) === actor.userId;
       }),
     ),
   /** Listing every order: a role. */
@@ -114,8 +105,10 @@ const listOrders = Effect.fn('Orders.list')(function* () {
   return yield* Access.any(
     OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
     OrderPolicy.listOwn.pipe(
-      Effect.andThen(Access.currentActor.userId),
-      Effect.andThen((userId) => OrderService.listOwn(userId)),
+      Effect.andThen(Access.currentActor),
+      Effect.andThen((actor) =>
+        actor.actorType === 'system' ? Effect.succeed([]) : OrderService.listOwn(actor.userId),
+      ),
     ),
   );
 });
@@ -130,28 +123,18 @@ const StorageTest = Layer.succeed(Storage)({
   ],
 });
 
-const admin = UserActor.make({ actorType: 'user', id: 'ada' });
-const sam = UserActor.make({ actorType: 'user', id: 'sam' });
-const kim = UserActor.make({ actorType: 'user', id: 'kim' });
-const agentForSam = AgentActor.make({ actorType: 'agent', runId: 'run-1', onBehalfOf: sam });
-const agentForAdmin = AgentActor.make({ actorType: 'agent', runId: 'run-2', onBehalfOf: admin });
+const admin = UserActor.make({ actorType: 'user', userId: 'ada' });
+const sam = UserActor.make({ actorType: 'user', userId: 'sam' });
+const kim = UserActor.make({ actorType: 'user', userId: 'kim' });
+const agentForSam = AgentActor.make({ actorType: 'agent', runId: 'run-1', userId: 'sam' });
+const agentForAdmin = AgentActor.make({ actorType: 'agent', runId: 'run-2', userId: 'ada' });
 const cron = SystemActor.make({ actorType: 'system', process: 'cron' });
 
 const orForbidden = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.catchIf(effect, Schema.is(Policy.Forbidden), () => Effect.succeed('forbidden' as const));
 
 describe('README policies', () => {
-  it('groups userId by actor type, and a missing type is a type error', () => {
-    void Match.type<typeof Actor.Type>().pipe(
-      // @ts-expect-error `system` has no handler
-      Match.discriminatorsExhaustive('actorType')({
-        user: (user) => user.id,
-        agent: (agent) => agent.onBehalfOf.id,
-      }),
-    );
-  });
-
-  it.effect('currentActor: hasRole and userId, typed from make', () =>
+  it.effect('currentActor: the actor with its own fields, and hasRole typed from make', () =>
     Effect.gen(function* () {
       // @ts-expect-error 'owner' is not a role of this application
       void Access.currentActor.hasRole('owner');
@@ -164,15 +147,12 @@ describe('README policies', () => {
       );
       assert.deepStrictEqual(isAdmin, [true, true, false, false]);
 
-      const userIds = yield* Effect.forEach([sam, agentForSam, cron], (actor) =>
-        orForbidden(Access.currentActor.userId).pipe(Access.provide(actor)),
-      );
-      assert.deepStrictEqual(userIds, ['sam', 'sam', 'forbidden']);
-      const bare = yield* orForbidden(Bare.currentActor.userId).pipe(Bare.provide(sam));
-      assert.strictEqual(bare, 'forbidden');
-
-      // `currentActor` is still the actor itself.
-      assert.deepStrictEqual(yield* Access.currentActor.pipe(Access.provide(sam)), sam);
+      // `currentActor` is the actor itself: any field of the schema, typed.
+      const actor = yield* Access.currentActor.pipe(Access.provide(agentForSam));
+      assert.deepStrictEqual(actor, agentForSam);
+      if (actor.actorType === 'agent') assert.strictEqual(actor.runId, 'run-1');
+      // @ts-expect-error a system actor has no `userId` field
+      void ((system: typeof SystemActor.Type) => system.userId);
     }).pipe(Effect.provide(StorageTest)),
   );
 
