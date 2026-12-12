@@ -9,10 +9,12 @@ import {
   type LiveTelemetryLog,
   type LiveTelemetrySnapshot,
   type LiveTelemetryTrace,
+  type SpanFailure,
   TelemetryStoreError,
 } from './internal/liveTelemetryService.ts';
 
 export { TelemetryStoreError };
+export type { SpanFailure };
 
 /** An attribute value, already shortened to `EFFECT_DEBUG_VALUE_LENGTH_LIMIT`. */
 export type TelemetryValue = string | number | boolean;
@@ -66,9 +68,14 @@ export type TelemetryEntry =
       readonly attributes: Readonly<Record<string, TelemetryValue>>;
       readonly durationMs: number;
       readonly status: 'success' | 'failure';
+      /** Why, when `status` is `failure`. */
+      readonly failure?: SpanFailure;
     }
   | {
-      /** The dashboard's own requests: forget everything recorded for this trace. */
+      /**
+       * The dashboard's own requests, or a trace the tail sampling dropped: forget everything
+       * recorded for this trace.
+       */
       readonly _tag: 'TraceDiscarded';
       readonly at: number;
       readonly traceId: string;
@@ -119,6 +126,7 @@ interface MutableSpan {
   endedAt?: number;
   durationMs?: number;
   status?: 'success' | 'failure';
+  failure?: SpanFailure;
   readonly logs: Array<LiveTelemetryLog>;
   readonly events: Array<LiveTelemetryEvent>;
 }
@@ -333,6 +341,7 @@ export const makeAggregator = (retention: Retention) => {
         span.durationMs = entry.durationMs;
         span.endedAt = span.startedAt + entry.durationMs;
         span.status = entry.status;
+        if (entry.failure !== undefined) span.failure = entry.failure;
         trace.updatedAt = entry.at;
         recordOperation(trace, span, entry.at);
         if (trace.rootSpanId !== entry.spanId) return;
@@ -445,8 +454,8 @@ export interface BatchedOptions<WriteError, ReadError, R> {
  * A store that writes somewhere slow (a database, a file, a remote service) without slowing your
  * requests: `record` only queues the entry, and a background fiber writes the queue every
  * `interval`, and once more when the layer closes. A full queue drops new entries; a failed write
- * is logged and its entries are lost. The dashboard's own traces are removed from the queue before
- * they are written.
+ * is logged and its entries are lost. A discarded trace (the dashboard's own, or one the tail
+ * sampling dropped) is removed from the queue; it is written only if part of it was written already.
  */
 export const batched = <WriteError, ReadError, R>(
   options: BatchedOptions<WriteError, ReadError, R>,
@@ -458,6 +467,8 @@ export const batched = <WriteError, ReadError, R>(
       const capacity = options.capacity ?? 10_000;
       let queue: Array<TelemetryEntry> = [];
       let dropped = 0;
+      // Traces with entries written already: discarding one of them must be written too.
+      const writtenTraces = new Set<string>();
 
       const flush = Effect.suspend(() => {
         const batch = queue;
@@ -469,6 +480,15 @@ export const batched = <WriteError, ReadError, R>(
             ? Effect.void
             : Effect.logWarning(`Telemetry store queue full: dropped ${lost} entries`);
         if (batch.length === 0) return warnLost;
+        for (const entry of batch) {
+          writtenTraces.delete(entry.traceId);
+          writtenTraces.add(entry.traceId);
+        }
+        // Keep the most recent ones: a set, in insertion order.
+        for (const traceId of writtenTraces) {
+          if (writtenTraces.size <= 10_000) break;
+          writtenTraces.delete(traceId);
+        }
         return options.write(batch).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning(`Telemetry store write failed: lost ${batch.length} entries`, cause),
@@ -494,6 +514,8 @@ export const batched = <WriteError, ReadError, R>(
             queue = queue.filter(
               (queued) => queued._tag === 'TraceDiscarded' || queued.traceId !== entry.traceId,
             );
+            // Nothing of it was written: it is gone already.
+            if (!writtenTraces.has(entry.traceId)) return;
           }
           if (queue.length >= capacity) dropped += 1;
           else queue.push(entry);

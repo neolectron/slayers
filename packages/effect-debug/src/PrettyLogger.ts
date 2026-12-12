@@ -1,20 +1,6 @@
-import {
-  Cause,
-  Config,
-  Context,
-  Data,
-  Effect,
-  Exit,
-  Formatter,
-  Layer,
-  Logger,
-  Match,
-  Option,
-  References,
-  Tracer,
-} from 'effect';
-import { dashboardAttribute } from './internal/dashboard.ts';
-import { delegateKey, findOwnSpan, optionsForDelegate } from './internal/delegatingSpan.ts';
+import { Cause, Config, Duration, Effect, Formatter, Layer, Match, References } from 'effect';
+import { captureInto, type Sink } from './internal/capture.ts';
+import type { TelemetryEntry, TelemetryValue } from './TelemetryStore.ts';
 
 const devColors = {
   reset: '\x1b[0m',
@@ -60,36 +46,34 @@ export const withErrorLogging = <A, E, R>(self: Effect.Effect<A, E, R>) =>
     ),
   );
 
-type StructuredLog = ReturnType<(typeof Logger.formatStructured)['log']>;
-type SpanEventAttributes = NonNullable<Parameters<Tracer.Span['event']>[2]>;
+type LogEntry = Extract<TelemetryEntry, { readonly _tag: 'LogWritten' }>;
 
-class DevLogEntry extends Data.TaggedClass('Log')<{ readonly log: StructuredLog }> {}
-
-class DevSpanEventEntry extends Data.TaggedClass('Event')<{
+interface SpanNode {
+  readonly _tag: 'Span';
   readonly name: string;
-  readonly attributes: SpanEventAttributes;
-}> {}
-
-class DevSpanNode extends Data.TaggedClass('Span')<{
-  readonly name: string;
-  readonly kind: Tracer.SpanKind;
-  readonly span: Tracer.Span;
-  readonly startTime: bigint;
-  readonly parent: DevSpanNode | undefined;
-  readonly entries: Array<DevTreeEntry>;
-}> {
-  endTime: bigint | undefined = undefined;
-  exit: Exit.Exit<unknown, unknown> | undefined = undefined;
+  readonly kind: string;
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly parent: SpanNode | undefined;
+  readonly entries: Array<TreeEntry>;
+  attributes: Record<string, TelemetryValue>;
+  durationMs: number | undefined;
+  status: 'success' | 'failure' | undefined;
 }
 
-type DevTreeEntry = DevLogEntry | DevSpanEventEntry | DevSpanNode;
+type TreeEntry =
+  | SpanNode
+  | { readonly _tag: 'Log'; readonly log: LogEntry }
+  | {
+      readonly _tag: 'Event';
+      readonly name: string;
+      readonly attributes: Readonly<Record<string, TelemetryValue>>;
+    };
 
 interface DevTreeState {
-  readonly spans: WeakMap<object, DevSpanNode | undefined>;
   readonly spanPattern: RegExp;
   readonly logSpanAttributes: boolean;
   readonly useColors: boolean;
-  readonly logDashboardSpans: boolean;
   readonly write: PrettySpanWriter;
 }
 
@@ -128,14 +112,16 @@ const matchesSpanPattern = (state: DevTreeState, name: string) => {
   return state.spanPattern.test(name);
 };
 
-const formatDuration = (startTime: bigint, endTime: bigint | undefined) => {
-  if (endTime === undefined) return 'running';
-  const milliseconds = Number(endTime - startTime) / 1_000_000;
+const formatDuration = (milliseconds: number | undefined) => {
+  if (milliseconds === undefined) return 'running';
   if (milliseconds < 10) return `${milliseconds.toFixed(1)}ms`;
   return `${Math.round(milliseconds)}ms`;
 };
 
-const formatAttributes = (state: DevTreeState, attributes: SpanEventAttributes) => {
+const formatAttributes = (
+  state: DevTreeState,
+  attributes: Readonly<Record<string, TelemetryValue>>,
+) => {
   const entries = Object.entries(attributes);
   if (entries.length === 0) return '';
   return ` ${color(state, '{', devColors.dim)} ${entries
@@ -181,8 +167,8 @@ const formatSpanName = (state: DevTreeState, name: string) => {
   )}${spacing === undefined ? '' : `${spacing}${color(state, suffix ?? '', devColors.brightWhite)}`}`;
 };
 
-const formatSpan = (state: DevTreeState, node: DevSpanNode) => {
-  const status = node.exit === undefined ? 'RUNNING' : Exit.isSuccess(node.exit) ? 'OK' : 'ERROR';
+const formatSpan = (state: DevTreeState, node: SpanNode) => {
+  const status = node.status === undefined ? 'RUNNING' : node.status === 'success' ? 'OK' : 'ERROR';
   const { color: statusColor, symbol: statusSymbol } = spanStatusStyles[status];
   const spanSymbol = node.parent === undefined ? devSymbols.rootSpan : devSymbols.span;
   const direction = Match.value(node.kind).pipe(
@@ -194,10 +180,8 @@ const formatSpan = (state: DevTreeState, node: DevSpanNode) => {
     node.kind === 'internal' || node.kind === 'server' || node.kind === 'client'
       ? ''
       : ` ${color(state, `[${node.kind}]`, devColors.magenta, devColors.dim)}`;
-  const attributes = state.logSpanAttributes
-    ? formatAttributes(state, Object.fromEntries(node.span.attributes))
-    : '';
-  const urlPath = node.span.attributes.get('url.path');
+  const attributes = state.logSpanAttributes ? formatAttributes(state, node.attributes) : '';
+  const urlPath = node.attributes['url.path'];
   const name =
     (node.kind === 'server' || node.kind === 'client') &&
     typeof urlPath === 'string' &&
@@ -212,10 +196,10 @@ const formatSpan = (state: DevTreeState, node: DevSpanNode) => {
     devColors.bold,
   )}${
     status === 'ERROR' ? ` ${color(state, status, statusColor, devColors.bold)}` : ''
-  } ${color(state, formatDuration(node.startTime, node.endTime), devColors.dim)}${attributes}`;
+  } ${color(state, formatDuration(node.durationMs), devColors.dim)}${attributes}`;
 };
 
-const logLevelColor = (level: StructuredLog['level']) => {
+const logLevelColor = (level: string) => {
   switch (level) {
     case 'TRACE':
       return devColors.gray;
@@ -233,7 +217,7 @@ const logLevelColor = (level: StructuredLog['level']) => {
   }
 };
 
-const logLevelSymbol = (level: StructuredLog['level']) => {
+const logLevelSymbol = (level: string) => {
   switch (level) {
     case 'TRACE':
       return devSymbols.Trace;
@@ -254,33 +238,24 @@ const logLevelSymbol = (level: StructuredLog['level']) => {
   }
 };
 
-const formatLog = (state: DevTreeState, entry: DevLogEntry) => {
-  const messages = Array.isArray(entry.log.message) ? entry.log.message : [entry.log.message];
-  const message = messages
-    .map((value) => (typeof value === 'string' ? value : Formatter.format(value)))
-    .join(' ');
-  const annotations = formatAttributes(state, {
-    ...entry.log.annotations,
-    ...Object.fromEntries(
-      Object.entries(entry.log.spans).map(([key, value]) => [key, `${value}ms`]),
-    ),
-  });
-  const cause = entry.log.cause === undefined ? '' : `\n${entry.log.cause}`;
+const formatLog = (state: DevTreeState, log: LogEntry) => {
+  const annotations = formatAttributes(state, log.annotations);
+  const cause = log.cause === undefined ? '' : `\n${log.cause}`;
 
   return `${color(
     state,
-    `${logLevelSymbol(entry.log.level)} ${entry.log.level.padEnd(5)}`,
-    logLevelColor(entry.log.level),
+    `${logLevelSymbol(log.level)} ${log.level.padEnd(5)}`,
+    logLevelColor(log.level),
     devColors.bold,
-  )} ${color(state, message, devColors.bold)}${annotations}${cause}`;
+  )} ${color(state, log.message, devColors.bold)}${annotations}${cause}`;
 };
 
-const formatSpanEvent = (state: DevTreeState, entry: DevSpanEventEntry) =>
+const formatSpanEvent = (state: DevTreeState, entry: Extract<TreeEntry, { _tag: 'Event' }>) =>
   `${color(state, `${devSymbols.event} EVENT`, devColors.magenta)} ${entry.name}${formatAttributes(state, entry.attributes)}`;
 
 const renderTreeEntry = (
   state: DevTreeState,
-  entry: DevTreeEntry,
+  entry: TreeEntry,
   prefix: string,
   isLast: boolean,
   lines: Array<string>,
@@ -288,7 +263,7 @@ const renderTreeEntry = (
   const connector = isLast ? '└─ ' : '├─ ';
   const value = Match.value(entry).pipe(
     Match.tag('Span', (span) => formatSpan(state, span)),
-    Match.tag('Log', (log) => formatLog(state, log)),
+    Match.tag('Log', ({ log }) => formatLog(state, log)),
     Match.tag('Event', (event) => formatSpanEvent(state, event)),
     Match.exhaustive,
   );
@@ -300,14 +275,14 @@ const renderTreeEntry = (
     lines.push(`${continuationPrefix}${valueLines[index]}`);
   }
 
-  if (!(entry instanceof DevSpanNode)) return;
+  if (entry._tag !== 'Span') return;
 
   for (const [index, child] of entry.entries.entries()) {
     renderTreeEntry(state, child, continuationPrefix, index === entry.entries.length - 1, lines);
   }
 };
 
-const renderTree = (state: DevTreeState, root: DevSpanNode) => {
+const renderTree = (state: DevTreeState, root: SpanNode) => {
   const lines = [formatSpan(state, root)];
   for (const [index, entry] of root.entries.entries()) {
     renderTreeEntry(state, entry, '', index === root.entries.length - 1, lines);
@@ -315,173 +290,184 @@ const renderTree = (state: DevTreeState, root: DevSpanNode) => {
   return `\n${lines.join('\n')}`;
 };
 
-class PrettySpan extends Tracer.NativeSpan {
-  readonly delegate: Tracer.Span;
-  get [delegateKey]() {
-    return this.delegate;
-  }
-  readonly visibleNode: DevSpanNode | undefined;
-  readonly node: DevSpanNode | undefined;
-  readonly state: DevTreeState;
-
-  constructor(
-    options: Parameters<Tracer.Tracer['span']>[0],
-    delegate: Tracer.Span,
-    visibleNode: DevSpanNode | undefined,
-    node: DevSpanNode | undefined,
-    state: DevTreeState,
-  ) {
-    super(options);
-    this.delegate = delegate;
-    this.visibleNode = visibleNode;
-    this.node = node;
-    this.state = state;
-    this._traceId = delegate.traceId;
-    this._spanId = delegate.spanId;
-  }
-
-  override end(endTime: bigint, exit: Exit.Exit<unknown, unknown>) {
-    super.end(endTime, exit);
-    this.delegate.end(endTime, exit);
-    const node = this.visibleNode;
-    if (node === undefined || node.endTime !== undefined) return;
-
-    node.endTime = endTime;
-    node.exit = exit;
-    if (node.parent !== undefined) return;
-    if (!this.state.logDashboardSpans && this.attributes.get(dashboardAttribute) === true) return;
-
-    this.state.write({
-      traceId: this.delegate.traceId,
-      spanId: this.delegate.spanId,
-      status: Exit.isSuccess(exit) ? 'success' : 'failure',
-      text: renderTree(this.state, node),
-      plainText: renderTree({ ...this.state, useColors: false }, node),
-    });
-  }
-
-  override attribute(...args: Parameters<Tracer.Span['attribute']>) {
-    super.attribute(...args);
-    this.delegate.attribute(...args);
-  }
-
-  override event(name: string, startTime: bigint, attributes: SpanEventAttributes = {}) {
-    super.event(name, startTime, attributes);
-    this.delegate.event(name, startTime, attributes);
-    this.node?.entries.push(new DevSpanEventEntry({ name, attributes }));
-  }
-
-  override addLinks(...args: Parameters<Tracer.Span['addLinks']>) {
-    super.addLinks(...args);
-    this.delegate.addLinks(...args);
-  }
+/** The spans of one trace: each one's own node, or its nearest visible ancestor's. */
+interface OpenTrace {
+  /** The running spans: each one's own node, or its nearest visible ancestor's. */
+  readonly spans: Map<string, { readonly node: SpanNode | undefined; readonly own: boolean }>;
+  /** The running visible spans without a visible parent: each one prints as a tree. */
+  readonly tops: Set<SpanNode>;
+  /** When it started, in milliseconds since the epoch. */
+  readonly since: number;
+  /** Something was added since it last printed. */
+  dirty: boolean;
 }
 
-const makePrettyTracer = (delegate: Tracer.Tracer, state: DevTreeState): Tracer.Tracer =>
-  Tracer.make({
-    span(options) {
-      const span = delegate.span(optionsForDelegate(options));
-      const ownParent = Option.isSome(options.parent)
-        ? findOwnSpan(options.parent.value, (candidate) => state.spans.has(candidate))
-        : undefined;
-      const parent = ownParent === undefined ? undefined : state.spans.get(ownParent);
-      const node = matchesSpanPattern(state, options.name)
-        ? new DevSpanNode({
-            name: options.name,
-            kind: options.kind,
-            span,
-            startTime: options.startTime,
-            parent,
-            entries: [],
-          })
-        : parent;
-
-      const isVisibleSpan = node !== undefined && node.span === span;
-      if (isVisibleSpan) parent?.entries.push(node);
-
-      const wrappedSpan = new PrettySpan(
-        options,
-        span,
-        isVisibleSpan ? node : undefined,
-        node,
-        state,
-      );
-
-      state.spans.set(wrappedSpan, node);
-      return wrappedSpan;
-    },
-    context: delegate.context,
-  });
-
-const fallbackPrettyLogger = Logger.consolePretty();
-
-const makePrettyLogger = (state: DevTreeState) =>
-  Logger.make((options) => {
-    const span = options.fiber.cache.span;
-    const ownSpan =
-      span === undefined ? undefined : findOwnSpan(span, (candidate) => state.spans.has(candidate));
-    const node = ownSpan === undefined ? undefined : state.spans.get(ownSpan);
-    if (node === undefined) {
-      fallbackPrettyLogger.log(options);
-      return;
-    }
-
-    node.entries.push(new DevLogEntry({ log: Logger.formatStructured.log(options) }));
-  });
-
-/** Keeps the installed loggers (exporters…) but Effect's default console one and its span-event one. */
-const withoutDefaultLoggers = (loggers: ReadonlySet<Logger.Logger<unknown, unknown>>) =>
-  new Set(
-    [...loggers].filter(
-      (logger) => logger !== Logger.defaultLogger && logger !== Logger.tracerLogger,
-    ),
+/** Forgets what was printed: only the running spans stay, to hold what comes next. */
+const prune = (node: SpanNode) => {
+  const running = node.entries.filter(
+    (entry): entry is SpanNode => entry._tag === 'Span' && entry.status === undefined,
   );
+  node.entries.splice(0, node.entries.length, ...running);
+  for (const child of running) prune(child);
+};
 
 /**
- * Buffers each trace until its root span ends, then renders its spans, events, and logs as one
- * ordered tree and hands it to `write`. Replaces Effect's default console logger; a log outside
- * any span is printed by Effect's pretty logger. Configured by `EFFECT_SPAN_LOG_ATTRIBUTES`,
- * `EFFECT_SPAN_LOG_PATTERN`, `EFFECT_SPAN_LOG_DASHBOARD` and `FORCE_COLOR`.
+ * Builds each tree from the captured entries, in the order they happen, and writes it when its
+ * root ends. A span that `spanPattern` hides hands its logs, events and child spans to its nearest
+ * visible ancestor. `flush` prints the traces open for `flushMs` so far, and forgets what it
+ * printed: a trace that runs for long (a worker loop under one span) shows up as it goes, in
+ * bounded memory.
+ */
+const makePrettySink = (state: DevTreeState, flushMs: number) => {
+  const traces = new Map<string, OpenTrace>();
+
+  const write = (node: SpanNode) =>
+    state.write({
+      traceId: node.traceId,
+      spanId: node.spanId,
+      status: node.status === 'failure' ? 'failure' : 'success',
+      text: renderTree(state, node),
+      plainText: renderTree({ ...state, useColors: false }, node),
+    });
+
+  /** A log outside any visible span (one the capture never saw, or `spanPattern` hides): a line. */
+  const writeLog = (log: LogEntry) =>
+    state.write({
+      traceId: log.traceId,
+      spanId: log.spanId,
+      status: log.level === 'ERROR' || log.level === 'FATAL' ? 'failure' : 'success',
+      text: `\n${formatLog(state, log)}`,
+      plainText: `\n${formatLog({ ...state, useColors: false }, log)}`,
+    });
+
+  const flush = (now: number) => {
+    for (const trace of traces.values()) {
+      if (now - trace.since < flushMs) return;
+      if (!trace.dirty) continue;
+      trace.dirty = false;
+      for (const top of trace.tops) {
+        write(top);
+        prune(top);
+      }
+    }
+  };
+
+  const sink: Sink = (entry) => {
+    const open = traces.get(entry.traceId);
+    if (open !== undefined) open.dirty = true;
+    switch (entry._tag) {
+      case 'SpanStarted': {
+        let trace = open;
+        if (trace === undefined) {
+          trace = { spans: new Map(), tops: new Set(), since: Date.now(), dirty: true };
+          traces.set(entry.traceId, trace);
+        }
+        const parent =
+          entry.parentSpanId === undefined ? undefined : trace.spans.get(entry.parentSpanId)?.node;
+        const own = matchesSpanPattern(state, entry.name);
+        const node: SpanNode | undefined = own
+          ? {
+              _tag: 'Span',
+              name: entry.name,
+              kind: entry.kind,
+              traceId: entry.traceId,
+              spanId: entry.spanId,
+              parent,
+              entries: [],
+              attributes: { ...entry.attributes },
+              durationMs: undefined,
+              status: undefined,
+            }
+          : parent;
+        if (own && node !== undefined) {
+          if (parent === undefined) trace.tops.add(node);
+          else parent.entries.push(node);
+        }
+        trace.spans.set(entry.spanId, { node, own });
+        return;
+      }
+      case 'SpanAttribute': {
+        const span = traces.get(entry.traceId)?.spans.get(entry.spanId);
+        if (span?.own && span.node !== undefined) span.node.attributes[entry.key] = entry.value;
+        return;
+      }
+      case 'SpanEvent': {
+        const span = traces.get(entry.traceId)?.spans.get(entry.spanId);
+        span?.node?.entries.push({ _tag: 'Event', name: entry.name, attributes: entry.attributes });
+        return;
+      }
+      case 'LogWritten': {
+        const span = traces.get(entry.traceId)?.spans.get(entry.spanId);
+        if (span?.node === undefined) writeLog(entry);
+        else span.node.entries.push({ _tag: 'Log', log: entry });
+        return;
+      }
+      case 'SpanEnded': {
+        const trace = traces.get(entry.traceId);
+        const span = trace?.spans.get(entry.spanId);
+        if (trace === undefined || span === undefined) return;
+        // A log written in it later (by a fiber that outlives it) prints on its own line.
+        trace.spans.delete(entry.spanId);
+        if (trace.spans.size === 0) traces.delete(entry.traceId);
+        const node = span.node;
+        if (!span.own || node === undefined) return;
+        node.attributes = { ...entry.attributes };
+        node.durationMs = entry.durationMs;
+        node.status = entry.status;
+        if (node.parent === undefined) {
+          trace.tops.delete(node);
+          write(node);
+        }
+        return;
+      }
+      case 'TraceDiscarded':
+        traces.delete(entry.traceId);
+        return;
+    }
+  };
+
+  return { sink, flush };
+};
+
+/**
+ * Renders each trace as one ordered tree of its spans, events and logs when its root span ends,
+ * and hands it to `write`. Replaces Effect's default console logger; a log outside any span is
+ * printed by Effect's pretty logger. The spans come from the same capture as the live telemetry
+ * dashboard's, so both show the same traces. Configured by `EFFECT_DEBUG_TERMINAL_ATTRIBUTES`,
+ * `EFFECT_DEBUG_TERMINAL_PATTERN`, `EFFECT_DEBUG_TERMINAL_FLUSH` (default five seconds: a trace
+ * still running after that prints what it has so far, then again as it goes) and `FORCE_COLOR`;
+ * the dashboard's own requests are left out unless `EFFECT_DEBUG_DASHBOARD_TRACES`.
  */
 export const makePrettyLoggerLayer = (write: PrettySpanWriter = writeToConsole) =>
-  Layer.unwrap(
+  captureInto(
     Effect.gen(function* () {
-      const logSpanAttributes = yield* Config.Boolean('EFFECT_SPAN_LOG_ATTRIBUTES').pipe(
-        Config.withDefault(false),
-      );
-      // The live telemetry dashboard polls every 750ms: its requests stay out of the terminal unless asked for.
-      const logDashboardSpans = yield* Config.Boolean('EFFECT_SPAN_LOG_DASHBOARD').pipe(
+      const logSpanAttributes = yield* Config.Boolean('EFFECT_DEBUG_TERMINAL_ATTRIBUTES').pipe(
         Config.withDefault(false),
       );
       const forceColor = yield* Config.String('FORCE_COLOR').pipe(Config.withDefault(''));
-      const spanPatternSource = yield* Config.String('EFFECT_SPAN_LOG_PATTERN').pipe(
+      const spanPatternSource = yield* Config.String('EFFECT_DEBUG_TERMINAL_PATTERN').pipe(
         Config.withDefault('.'),
       );
       const spanPattern = yield* Effect.try(() => new RegExp(spanPatternSource)).pipe(
         Effect.orElseSucceed(() => /./),
       );
-
-      return Layer.effectContext(
-        Effect.gen(function* () {
-          const delegate = yield* Effect.tracer;
-          const state: DevTreeState = {
-            spans: new WeakMap(),
-            spanPattern,
-            logSpanAttributes,
-            useColors: forceColor !== '0',
-            logDashboardSpans,
-            write,
-          };
-          const loggers = withoutDefaultLoggers(yield* Logger.CurrentLoggers);
-          loggers.add(makePrettyLogger(state));
-
-          return Context.empty().pipe(
-            Context.add(Tracer.Tracer, makePrettyTracer(delegate, state)),
-            Context.add(Logger.CurrentLoggers, loggers),
-          );
-        }),
+      const flushMs = Duration.toMillis(
+        yield* Config.Duration('EFFECT_DEBUG_TERMINAL_FLUSH').pipe(
+          Config.withDefault(Duration.seconds(5)),
+        ),
       );
+      const { sink, flush } = makePrettySink(
+        { spanPattern, logSpanAttributes, useColors: forceColor !== '0', write },
+        flushMs,
+      );
+      yield* Effect.sleep(Math.max(10, flushMs / 2)).pipe(
+        Effect.andThen(Effect.sync(() => flush(Date.now()))),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      return sink;
     }),
+    { replacesConsole: true },
   );
 
 /** `makePrettyLoggerLayer()`, writing to the console: failed traces to stderr, others to stdout. */

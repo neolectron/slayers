@@ -16,6 +16,17 @@ export interface LiveTelemetryEvent {
   readonly attributes: Readonly<Record<string, string | number | boolean>>;
 }
 
+/** Why a span failed. */
+export interface SpanFailure {
+  /**
+   * `error`: an expected error, in the error channel (`Effect.fail`); `defect`: a die or a throw;
+   * `interruption`: interrupted, nothing else.
+   */
+  readonly kind: 'error' | 'defect' | 'interruption';
+  /** The error's `_tag`, for an `error` that has one: `OrderNotFound`… */
+  readonly tag?: string;
+}
+
 export interface LiveTelemetrySpan {
   readonly phase: 'start' | 'end';
   readonly name: string;
@@ -28,6 +39,7 @@ export interface LiveTelemetrySpan {
   readonly endedAt?: number;
   readonly durationMs?: number;
   readonly status?: 'success' | 'failure';
+  readonly failure?: SpanFailure;
   readonly logs: ReadonlyArray<LiveTelemetryLog>;
   readonly events: ReadonlyArray<LiveTelemetryEvent>;
 }

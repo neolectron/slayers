@@ -35,7 +35,7 @@ describe('a custom TelemetryStore', () => {
 
     expect(entries.map((entry) => entry._tag)).toEqual([
       'SpanStarted',
-      'SpanEvent', // Effect's tracer logger also adds each log as a span event
+      // Effect's tracer logger also adds each log to its span as an event: recorded once, as a log.
       'LogWritten',
       'SpanStarted',
       'SpanEnded',
@@ -132,9 +132,9 @@ describe('TelemetryStore.batched', () => {
     }).pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
 
     expect(seen.before).toBe(0);
-    expect(seen.after).toBe(6);
+    expect(seen.after).toBe(5);
     // The second run was still queued when the program ended: the close wrote it.
-    expect(written.flat()).toHaveLength(12);
+    expect(written.flat()).toHaveLength(10);
     expect(written.flat().some((entry) => 'name' in entry && entry.name === 'db.insert')).toBe(
       false,
     );
@@ -160,7 +160,7 @@ describe('TelemetryStore.batched', () => {
     const full = makeBatched({ capacity: 2 });
     await program.pipe(Effect.provide(makeLiveTelemetryLayer(full.layer)), Effect.runPromise);
     expect(full.written.flat()).toHaveLength(2);
-    expect(full.warnings).toContain('Telemetry store queue full: dropped 4 entries');
+    expect(full.warnings).toContain('Telemetry store queue full: dropped 3 entries');
 
     const failing = makeBatched({ failWrites: true });
     const result = await program.pipe(
@@ -169,6 +169,6 @@ describe('TelemetryStore.batched', () => {
       Effect.runPromise,
     );
     expect(result).toBe('done');
-    expect(failing.warnings).toContain('Telemetry store write failed: lost 6 entries');
+    expect(failing.warnings).toContain('Telemetry store write failed: lost 5 entries');
   });
 });

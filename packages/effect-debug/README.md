@@ -12,9 +12,20 @@ import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/ef
 Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
 ```
 
-`DebugLayer` is `PrettyLoggerLayer` and `LiveTelemetryLayer` together. Both replace the tracer,
-so side by side in `Layer.mergeAll` only one of them would see the spans: `DebugLayer` stacks
-them. Provide either one alone when you only want that one.
+`DebugLayer` is `PrettyLoggerLayer` and `LiveTelemetryLayer` together. Provide either one alone
+when you only want that one; together, in any order or side by side in `Layer.mergeAll`, they share
+one capture: a single tracer and logger that turn each span, span event and log into an entry,
+which the terminal renders and the dashboard stores. Both show the same traces, with the same
+values, and the dashboard's own requests are left out of both.
+
+The capture decorates the tracer you already have (Effect's `Otlp`…), which still gets every span
+and the logs as span events. The settings it shares:
+
+| Config                            | Default | Effect                                                     |
+| --------------------------------- | ------- | ---------------------------------------------------------- |
+| `EFFECT_DEBUG_ATTRIBUTE_LIMIT`    | `64`    | Attributes kept per span.                                  |
+| `EFFECT_DEBUG_VALUE_LENGTH_LIMIT` | `4000`  | Characters kept per value.                                 |
+| `EFFECT_DEBUG_DASHBOARD_TRACES`   | `false` | `true` keeps the dashboard's own requests, in both places. |
 
 ## `PrettyLogger`: one tree per trace
 
@@ -22,7 +33,9 @@ them. Provide either one alone when you only want that one.
 
 Each trace is buffered until its root span ends, then printed once as a tree: spans with their
 duration and outcome, the logs and span events in the order they happened, and the cause of a
-failure under the span it failed in. A failed trace goes to stderr.
+failure under the span it failed in. A failed trace goes to stderr. A trace still running after
+`EFFECT_DEBUG_TERMINAL_FLUSH` (a worker loop under one span) prints what it has so far, then what
+is new each time: the buffer only holds what has not been printed.
 
 ```ts
 Effect.runFork(program.pipe(Effect.provide(PrettyLogger.PrettyLoggerLayer)));
@@ -38,12 +51,12 @@ Effect.runFork(program.pipe(Effect.provide(PrettyLogger.PrettyLoggerLayer)));
 `PrettyLoggerLayer` keeps the other loggers you installed (an OpenTelemetry exporter…). For JSON
 lines, use Effect's own `Logger.layer([Logger.consoleJson])`.
 
-| Config                       | Default | Effect                                        |
-| ---------------------------- | ------- | --------------------------------------------- |
-| `EFFECT_SPAN_LOG_PATTERN`    | `.`     | Only spans whose name matches appear.         |
-| `EFFECT_SPAN_LOG_ATTRIBUTES` | `false` | `true` prints span attributes next to spans.  |
-| `EFFECT_SPAN_LOG_DASHBOARD`  | `false` | `true` also prints the dashboard's own polls. |
-| `FORCE_COLOR`                |         | `0` disables colors.                          |
+| Config                             | Default     | Effect                                                                      |
+| ---------------------------------- | ----------- | --------------------------------------------------------------------------- |
+| `EFFECT_DEBUG_TERMINAL_PATTERN`    | `.`         | Only spans whose name matches appear.                                       |
+| `EFFECT_DEBUG_TERMINAL_ATTRIBUTES` | `false`     | `true` prints span attributes next to spans.                                |
+| `EFFECT_DEBUG_TERMINAL_FLUSH`      | `5 seconds` | A trace running this long prints what it has so far, then again as it goes. |
+| `FORCE_COLOR`                      |             | `0` disables colors.                                                        |
 
 ### Choosing by environment
 
@@ -87,7 +100,7 @@ There is no build step, no bundle, no CDN and no other dependency: the browser l
 dashboard's modules and the `effect` modules they import from your own installed `effect`,
 through an import map (about 270 modules, 1.2 MB gzipped, mounted in 0.3 to 0.5 s on localhost,
 cached for good after the first visit). Its own requests stay out of the dashboard, and out of the
-terminal unless `EFFECT_SPAN_LOG_DASHBOARD=true`.
+terminal, unless `EFFECT_DEBUG_DASHBOARD_TRACES=true`.
 
 What it shows:
 
@@ -295,6 +308,20 @@ Read the same data from code: `yield* (yield* LiveTelemetry.LiveTelemetry).snaps
 The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`, and
 `EFFECT_DEBUG_OPERATION_LIMIT`, are the memory store's; another store decides what it keeps.
 
+### Tail sampling
+
+Under [`@slayers/tail-sampling`](../tail-sampling), the dashboard keeps the traces your exporter
+keeps: when a trace's root span ends with `tail_sampling.decision=drop`, the store forgets it. Provide
+the sampling under the debug layers, so they see every span as it happens (the terminal prints them
+all):
+
+```ts
+Effect.provide(DebugLayer.pipe(Layer.provideMerge(TailSampling.layer)));
+```
+
+A trace still running shows in the dashboard until its root ends. This package does not depend on
+`@slayers/tail-sampling`: it reads the attribute.
+
 ### Where the data lives
 
 `LiveTelemetryLayer` turns every span, log and span event into a `TelemetryEntry` (plain JSON:
@@ -326,7 +353,8 @@ const MyTelemetryStore = TelemetryStore.batched({
 graph from the entries you read back. `record` only queues: the writes run on a background fiber,
 untraced. A full queue (`capacity`, 10 000 by default) drops new entries and a failed write loses
 its batch, both with a warning; your requests never wait or fail for the telemetry. The
-dashboard's own requests are removed before they are written. When `snapshot` fails, the data URL
+dashboard's own requests, and the traces the tail sampling drops, are removed before they are
+written. When `snapshot` fails, the data URL
 answers 503 and the page keeps its last data with a "Reconnecting" badge.
 
 The demo saves its telemetry to PostgreSQL with Kysely, in about 80 lines:

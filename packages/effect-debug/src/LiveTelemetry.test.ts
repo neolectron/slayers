@@ -1,5 +1,5 @@
 import { NodeServices } from '@effect/platform-node';
-import { ConfigProvider, Effect, Layer } from 'effect';
+import { ConfigProvider, Data, Effect, Layer } from 'effect';
 import { HttpServerResponse } from 'effect/http';
 import { HttpRouter } from 'effect/http';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -143,5 +143,28 @@ describe('LiveTelemetryHttpLayer', () => {
     } finally {
       await app.dispose();
     }
+  });
+});
+
+describe('why a span failed', () => {
+  class OrderNotFound extends Data.TaggedError('OrderNotFound')<{}> {}
+
+  it('is recorded on the span: an error with its tag, a defect, an interruption', async () => {
+    const snapshot = await Effect.gen(function* () {
+      yield* new OrderNotFound().pipe(Effect.withSpan('error'), Effect.exit);
+      yield* Effect.die('broken').pipe(Effect.withSpan('defect'), Effect.exit);
+      yield* Effect.interrupt.pipe(Effect.withSpan('interruption'), Effect.exit);
+      yield* Effect.void.pipe(Effect.withSpan('success'));
+      return yield* (yield* LiveTelemetry).snapshot;
+    }).pipe(Effect.provide(TestLiveTelemetryLayer), Effect.runPromise);
+
+    expect(
+      snapshot.completedTraces.map((trace) => [trace.name, trace.spans[0]?.failure]).toReversed(),
+    ).toEqual([
+      ['error', { kind: 'error', tag: 'OrderNotFound' }],
+      ['defect', { kind: 'defect' }],
+      ['interruption', { kind: 'interruption' }],
+      ['success', undefined],
+    ]);
   });
 });

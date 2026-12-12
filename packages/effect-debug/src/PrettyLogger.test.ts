@@ -84,6 +84,63 @@ describe('PrettyLoggerLayer', () => {
   });
 });
 
+describe('EFFECT_DEBUG_TERMINAL_PATTERN', () => {
+  it('hides the spans it does not match: their logs join the nearest shown ancestor', async () => {
+    const written: Array<PrettySpanLog> = [];
+    await Effect.runPromise(
+      Effect.logInfo('inside hidden').pipe(
+        Effect.withSpan('db.query'),
+        Effect.andThen(Effect.logInfo('inside shown').pipe(Effect.withSpan('Orders.load'))),
+        Effect.withSpan('Orders.get'),
+        Effect.provide(
+          makePrettyLoggerLayer((log) => written.push(log)).pipe(
+            withConfig({ EFFECT_DEBUG_TERMINAL_PATTERN: '^Orders' }),
+          ),
+        ),
+      ),
+    );
+
+    expect(written.map((log) => withoutDurations(log.plainText))).toEqual([
+      `
+◆ Orders.get  ✓ <duration>
+├─ ● INFO  inside hidden
+└─ ◇ Orders.load  ✓ <duration>
+   └─ ● INFO  inside shown`,
+    ]);
+  });
+});
+
+describe('EFFECT_DEBUG_TERMINAL_FLUSH', () => {
+  it('prints a long trace as it goes, and only what is new each time', async () => {
+    const written: Array<PrettySpanLog> = [];
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* Effect.logInfo('tick 1').pipe(Effect.withSpan('Worker.step'));
+        yield* Effect.sleep('80 millis');
+        yield* Effect.logInfo('tick 2').pipe(Effect.withSpan('Worker.step'));
+      }).pipe(
+        Effect.withSpan('Worker.run'),
+        Effect.provide(
+          makePrettyLoggerLayer((log) => written.push(log)).pipe(
+            withConfig({ EFFECT_DEBUG_TERMINAL_FLUSH: '40 millis' }),
+          ),
+        ),
+      ),
+    );
+
+    expect(written.map((log) => withoutDurations(log.plainText))).toEqual([
+      `
+◆ Worker.run  … running
+└─ ◇ Worker.step  ✓ <duration>
+   └─ ● INFO  tick 1`,
+      `
+◆ Worker.run  ✓ <duration>
+└─ ◇ Worker.step  ✓ <duration>
+   └─ ● INFO  tick 2`,
+    ]);
+  });
+});
+
 describe('the logger layers ignore NODE_ENV', () => {
   afterEach(() => vi.restoreAllMocks());
 
