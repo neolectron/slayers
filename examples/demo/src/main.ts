@@ -20,6 +20,7 @@ import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
 import { HttpLogger, LiveTelemetry, makeDebugLayer, PrettyLogger } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
+import * as TailSampling from '@slayers/tail-sampling';
 import { Context, Data, Effect, Layer, Schema } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { Kysely, PGliteDialect } from 'kysely';
@@ -128,6 +129,12 @@ const Routes = Layer.mergeAll(
       }),
     ),
   ),
+  // Health checks are never kept by chance; a failing one still is.
+  HttpRouter.add(
+    'GET',
+    '/health',
+    Effect.succeed(HttpServerResponse.empty({ status: 204 })).pipe(TailSampling.drop),
+  ),
   HttpRouter.add(
     'GET',
     '/boom',
@@ -152,6 +159,12 @@ const DebugLayer = makeDebugLayer(
 );
 
 Layer.launch(HttpLive).pipe(
-  Effect.provide([Database.layer, DebugLayer, PrettyLogger.LogLevelLayer]),
+  Effect.provide([
+    Database.layer,
+    // Sampled under the debug layers: the terminal prints every trace, the dashboard keeps the
+    // ones the sampling keeps (all of them unless EFFECT_SAMPLE_RATE is set).
+    DebugLayer.pipe(Layer.provideMerge(TailSampling.layer)),
+    PrettyLogger.LogLevelLayer,
+  ]),
   NodeRuntime.runMain,
 );

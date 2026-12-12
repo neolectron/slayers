@@ -83,6 +83,9 @@ importers:
       '@slayers/policy':
         specifier: workspace:*
         version: link:../../packages/policy
+      '@slayers/tail-sampling':
+        specifier: workspace:*
+        version: link:../../packages/tail-sampling
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -171,6 +174,36 @@ importers:
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(vitest@5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11)))
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11))
+
+  packages/tail-sampling:
+    devDependencies:
+      '@effect/language-service':
+        specifier: 'catalog:'
+        version: 0.87.5
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@effect/tsgo':
+        specifier: 'catalog:'
+        version: 0.76.2
+      '@effect/vitest':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)(vitest@5.0.5(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11)))
+      '@slayers/effect-debug':
+        specifier: workspace:*
+        version: link:../effect-debug
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
       effect:
         specifier: 'catalog:'
         version: 4.2.1

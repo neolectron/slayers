@@ -15,6 +15,7 @@
     "@slayers/effect-debug": "workspace:*",
     "@slayers/effect-kysely": "workspace:*",
     "@slayers/policy": "workspace:*",
+    "@slayers/tail-sampling": "workspace:*",
     "effect": "catalog:",
     "kysely": "catalog:"
   },

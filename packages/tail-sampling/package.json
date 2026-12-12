@@ -1,0 +1,49 @@
+{
+  "name": "@slayers/tail-sampling",
+  "version": "0.1.0",
+  "description": "Tail sampling for Effect: every exporter keeps the traces that failed, ran slow or were marked, and a share of the rest, decided as soon as it is known.",
+  "author": "neolectron",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neolectron/slayers.git",
+    "directory": "packages/tail-sampling"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/TailSampling.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/TailSampling.d.ts",
+        "default": "./dist/TailSampling.js"
+      }
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@effect/language-service": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@effect/tsgo": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@slayers/effect-debug": "workspace:*",
+    "@types/node": "catalog:",
+    "effect": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  }
+}

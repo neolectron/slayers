@@ -10,6 +10,7 @@ you drop into your program.
 | [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, quiet HTTP error logging, and a CLI that maps your services. |
 | [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                |
 | [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                        |
+| [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                    |
 
 ## See it
 
@@ -270,6 +271,34 @@ error. [More](packages/policy/README.md): list scopes (`order:list` / `order:lis
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and
 `HttpPolicy.coverage(Api)` lists the endpoints it does not guard, for a test. [More](packages/policy/README.md).
+
+## tail-sampling
+
+Keep the traces that matter, whole, in whatever exporter you use. Provide it over the exporter:
+
+```ts
+import * as TailSampling from '@slayers/tail-sampling';
+
+const Observability = TailSampling.layer.pipe(Layer.provideMerge(Otlp.layerJson({ baseUrl })));
+```
+
+A trace is kept as soon as one of these is known, and streams from then on:
+
+- it was drawn by chance at its start (`EFFECT_SAMPLE_RATE`, drawn from the trace id, so services
+  sampling at the same rate keep the same traces);
+- a span fails, dies or answers a 5xx, or an error is logged in it;
+- it runs for `EFFECT_SAMPLE_SLOW` (1 second by default);
+- the code says so:
+
+```ts
+HttpRouter.add('POST', '/payments', pay.pipe(TailSampling.keep)); // always kept
+HttpRouter.add('GET', '/health', check.pipe(TailSampling.drop)); // never kept by chance
+```
+
+Otherwise it is dropped when its root span ends. Only the traces not drawn are held, at most
+`EFFECT_SAMPLE_SLOW` long and 512 spans and logs each. The root span says why
+(`tail_sampling.reason`). Under it, `effect-debug`'s dashboard keeps the same traces and the
+terminal still prints them all. [More](packages/tail-sampling/README.md).
 
 ## Develop
 

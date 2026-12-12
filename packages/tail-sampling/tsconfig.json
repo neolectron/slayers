@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/http/HttpClient#HttpClient",
+          "effect/http/HttpClient#make",
+          "effect/http/HttpClientResponse#fromWeb",
+          "effect/observability/Otlp#layerJson"
+        ]
+      }
+    ]
+  },
+  "include": ["src/**/*.ts"]
+}
