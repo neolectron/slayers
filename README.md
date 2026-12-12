@@ -44,7 +44,7 @@ Help you and your agent observe and **debug Effect apps while building**.
 Bring your own storage layer to persist traces and logs if your app kills or reloads, see [how](packages/effect-debug/README.md#where-the-data-lives).
 
 **No build step, no CDN, no dependency**
-The dashboard is an `effect/ui` app that the server hands to the browser as plain modules. Provide it only where you want it. Its tuning is read with `Config`: see
+The dashboard is an `effect/ui` app that the server hands to the browser as plain modules. Provide it only where you want it. Configure it with `Effect.Config`: see
 [the package README](packages/effect-debug/README.md).
 
 ## Effect-kysely (a nice querybuilder)
