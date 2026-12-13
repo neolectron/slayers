@@ -153,11 +153,11 @@ describe('trace.completed', () => {
     run(
       Effect.gen(function* () {
         const events = yield* TelemetryEvents;
-        const slow = yield* events.subscribe('trace.completed', { min_duration_ms: 25 });
+        const slow = yield* events.subscribe('trace.completed', { min_duration_ms: 100 });
         const all = yield* events.subscribe('trace.completed', {});
         const start = events.poll({ subscription: all, cursor: null });
         yield* Effect.void.pipe(Effect.withSpan('Fast.op'));
-        yield* Effect.sleep('40 millis').pipe(Effect.withSpan('Slow.op'));
+        yield* Effect.sleep('150 millis').pipe(Effect.withSpan('Slow.op'));
 
         const names = (subscription: typeof all) =>
           events

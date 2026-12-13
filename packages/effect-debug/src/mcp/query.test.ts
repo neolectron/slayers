@@ -48,7 +48,7 @@ const defect = Effect.die(new Error('disk on fire')).pipe(
   Effect.withSpan('POST /upload'),
   Effect.exit,
 );
-const slow = Effect.sleep('30 millis').pipe(Effect.withSpan('Reports.build'));
+const slow = Effect.sleep('150 millis').pipe(Effect.withSpan('Reports.build'));
 
 describe('parseSince', () => {
   it('reads 30s, 15m, 6h, 7d, and nothing else', () => {
@@ -75,7 +75,7 @@ describe('searchTraces', () => {
     expect(names({ status: 'failure' })).toEqual(['GET /orders/1', 'POST /upload']);
     expect(names({ error_tag: 'OrderNotFound' })).toEqual(['GET /orders/1', 'GET /orders/2']);
     expect(names({ span_name: 'files' })).toEqual(['POST /upload']);
-    expect(names({ min_duration_ms: 25 })).toEqual(['Reports.build']);
+    expect(names({ min_duration_ms: 100 })).toEqual(['Reports.build']);
     expect(names({ text: 'disk on fire' })).toEqual(['POST /upload']);
     // A caught error says so: it is not what ended the trace.
     expect(searchTraces(snapshot, { span_name: '/orders/2' }, page, now)).toContain(

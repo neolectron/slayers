@@ -2,7 +2,18 @@
  * The `slayers-effect-graph` command, built with `effect/cli`. Run it with `bin.ts`, or embed
  * `command` in your own CLI as a subcommand.
  */
-import { Console, Duration, Effect, FileSystem, Option, Path, Ref, Stream } from 'effect';
+import {
+  Console,
+  Duration,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Path,
+  Ref,
+  Semaphore,
+  Stream,
+} from 'effect';
 import { CliError, Command, Flag } from 'effect/cli';
 import type { ArchitectureGraph } from './ArchitectureGraph.ts';
 import { createGenerator, type FileChanges, type GenerateOptions } from './generate.ts';
@@ -152,9 +163,10 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
         );
       });
 
-      yield* run();
-      if (!input.watch) return;
+      if (!input.watch) return yield* run();
 
+      // One run at a time: a change seen during a run is generated after it.
+      const lock = yield* Semaphore.make(1);
       const pending = yield* Ref.make(emptyPending());
       const flush = Effect.gen(function* () {
         const changes = yield* Ref.getAndSet(pending, emptyPending());
@@ -171,11 +183,14 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
           deleted: [...changes.deleted],
         });
       }).pipe(
+        lock.withPermits(1),
         // A broken file must not stop the watcher: report it and wait for the next change.
         Effect.catch((error) => Console.error(`slayers-effect-graph: ${String(error.cause)}`)),
       );
 
-      yield* fs.watch(projectRoot, { recursive: true }).pipe(
+      // Watch before the first run: a file saved while it runs (or right after it reports) is
+      // seen, not lost between the report and the watcher starting.
+      const watching = yield* fs.watch(projectRoot, { recursive: true }).pipe(
         Stream.map((event) => ({ ...event, path: path.resolve(projectRoot, event.path) })),
         Stream.filter(
           (event) =>
@@ -203,7 +218,11 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
         ),
         Stream.debounce(Duration.millis(120)),
         Stream.runForEach(() => flush),
+        Effect.forkScoped,
       );
+      yield* Effect.yieldNow;
+      yield* run().pipe(lock.withPermits(1));
+      yield* Fiber.join(watching);
     }, Effect.scoped),
   ),
 );

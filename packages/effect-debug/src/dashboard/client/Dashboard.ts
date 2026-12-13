@@ -513,9 +513,15 @@ export const Dashboard = Html.component({
       case 'CancelledLaneDrag':
         return model.laneDrag === null ? model : $.evolve({ laneDrag: null });
       case 'DroppedLane': {
-        const drag = model.laneDrag;
+        const dragged = model.laneDrag;
         // A pointer release only ends a pointer drag, not one started from the keyboard.
-        if (drag === null || (msg.pointer && drag.startX === null)) return model;
+        if (dragged === null || (msg.x !== null && dragged.startX === null)) return model;
+        // Where the pointer was let go, not the last move seen: a busy page coalesces or loses
+        // moves, and the lane must land where it was dropped.
+        const drag =
+          msg.x === null || dragged.startX === null
+            ? dragged
+            : { ...dragged, offset: msg.x - dragged.startX };
         const derived = derive(model);
         const { over } = laneDragLayout(
           { group: drag.group, offset: drag.offset, keyboard: drag.startX === null },

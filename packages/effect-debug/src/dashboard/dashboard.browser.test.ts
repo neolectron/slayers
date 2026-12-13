@@ -190,6 +190,7 @@ const launchChrome = async () => {
     send,
     evaluate,
     waitFor,
+    pageState,
     center,
     mouse,
     hover,
@@ -489,13 +490,31 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
       }
       throw new Error('The lanes never stopped moving');
     };
-    const [handle, target] = await settledCenters();
-    await chrome.mouse('mouseMoved', handle.x, handle.y, 0);
-    await chrome.mouse('mousePressed', handle.x, handle.y);
-    for (let step = 1; step <= 8; step++) {
-      await chrome.mouse('mouseMoved', handle.x + ((target.x - handle.x) * step) / 8, handle.y);
-      await sleep(30);
-    }
+    // A new trace can re-lay the graph out between measuring the handle and pressing it: press
+    // until the handle is held, as a person would grab it again.
+    const grab = async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const centers = await settledCenters();
+        const [handle] = centers;
+        await chrome.mouse('mouseMoved', handle.x, handle.y, 0);
+        await chrome.mouse('mousePressed', handle.x, handle.y);
+        const held = await chrome
+          .waitFor(
+            `document.querySelector('[data-lane-handle="http"]')?.getAttribute('aria-pressed') === 'true'`,
+            1500,
+          )
+          .catch(() => false);
+        if (held) return centers;
+        await chrome.mouse('mouseReleased', handle.x, handle.y, 0);
+        await sleep(200);
+      }
+      throw new Error(`The lane handle was never grabbed\npage: ${await chrome.pageState()}`);
+    };
+    const [handle, target] = await grab();
+    // One small move, then the release far away: the moves in between are lost, as a busy page
+    // (a CI runner) coalesces them. The lane lands where it is let go.
+    await chrome.mouse('mouseMoved', handle.x + 4, handle.y);
+    await sleep(30);
     await chrome.mouse('mouseReleased', target.x, handle.y, 0);
     await chrome.waitFor(
       `[...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup).indexOf('http') > 0`,

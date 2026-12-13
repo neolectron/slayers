@@ -691,14 +691,14 @@ const lane = (
           // Always sent: a busy page can deliver these before it re-renders after the grab, so
           // `dragging` here may be stale. `update` reads the current drag and ignores the rest.
           .on('pointermove', ({ x }) => Msg.MovedLane({ x }))
-          .on('pointerup', () => Msg.DroppedLane({ pointer: true }))
+          .on('pointerup', ({ x }) => Msg.DroppedLane({ x }))
           .on('pointercancel', () => Msg.CancelledLaneDrag())
           .on(
             'keydown',
             ({ key }) => {
               if (key === ' ' || key === 'Enter') {
                 return dragging
-                  ? Msg.DroppedLane({ pointer: false })
+                  ? Msg.DroppedLane({ x: null })
                   : Msg.GrabbedLane({ group, x: null });
               }
               if (!dragging) return undefined;

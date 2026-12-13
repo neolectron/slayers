@@ -146,7 +146,8 @@ export const Msg = UiSchema.TaggedEnum({
   GrabbedLane: { group: Schema.String, x: Schema.NullOr(Schema.Finite) },
   MovedLane: { x: Schema.Finite },
   SteppedLane: { by: Schema.Finite },
-  DroppedLane: { pointer: Schema.Boolean },
+  /** `x`: where the pointer was released, or `null` for a keyboard drop. */
+  DroppedLane: { x: Schema.NullOr(Schema.Finite) },
   CancelledLaneDrag: {},
   // page
   ToggledShortcuts: { open: Schema.Boolean },
