@@ -57,6 +57,19 @@ const formatValue = (value: unknown, limit: number): string => {
   return formatted.length <= limit ? formatted : `${formatted.slice(0, limit)}…`;
 };
 
+/** A stack frame inside Node itself (`node:internal/…`, `node:diagnostics_channel`…): it says nothing about the program. */
+const nodeInternalFrame = /^\s*at (?:.*\()?node:[\w/.-]+:\d+:\d+\)?$/;
+
+/** A cause as text, without Node's internal stack frames, shortened to `limit`. */
+const formatCause = (cause: string, limit: number) =>
+  formatValue(
+    cause
+      .split('\n')
+      .filter((line) => !nodeInternalFrame.test(line))
+      .join('\n'),
+    limit,
+  );
+
 const valueOf = (value: unknown, settings: CaptureSettings): TelemetryValue =>
   typeof value === 'number' || typeof value === 'boolean'
     ? value
@@ -92,7 +105,7 @@ class Hub {
   }
 
   emit(entry: TelemetryEntry) {
-    if (this.discarded.has(entry.traceId)) return;
+    if (entry.traceId !== undefined && this.discarded.has(entry.traceId)) return;
     for (const sink of this.sinks) sink(entry);
   }
 
@@ -108,12 +121,15 @@ class Hub {
   }
 }
 
-const failureOf = (cause: Cause.Cause<unknown>): SpanFailure => {
-  if (Cause.hasDies(cause)) return { kind: 'defect' };
+const failureOf = (cause: Cause.Cause<unknown>, settings: CaptureSettings): SpanFailure => {
+  const pretty = formatCause(Cause.pretty(cause), settings.valueLengthLimit);
+  if (Cause.hasDies(cause)) return { kind: 'defect', cause: pretty };
   const error = Cause.findErrorOption(cause);
   if (Option.isNone(error)) return { kind: 'interruption' };
   const tag = Predicate.hasProperty(error.value, '_tag') ? error.value._tag : undefined;
-  return typeof tag === 'string' ? { kind: 'error', tag } : { kind: 'error' };
+  return typeof tag === 'string'
+    ? { kind: 'error', tag, cause: pretty }
+    : { kind: 'error', cause: pretty };
 };
 
 /** Effect's `Logger.tracerLogger` mirrors each log as a span event: the log is captured already. */
@@ -148,7 +164,7 @@ class CapturedSpan extends Tracer.NativeSpan {
       durationMs: Number(endTime - this.startTime) / 1_000_000,
       ...(Exit.isSuccess(exit)
         ? { status: 'success' }
-        : { status: 'failure', failure: failureOf(exit.cause) }),
+        : { status: 'failure', failure: failureOf(exit.cause, this.hub.settings) }),
     });
   }
 
@@ -212,10 +228,10 @@ const makeTracer = (delegate: Tracer.Tracer, hub: Hub): Tracer.Tracer =>
     context: delegate.context,
   });
 
+/** Every log, inside a span or not: a log outside any span has no trace. */
 const makeLogger = (hub: Hub) =>
   Logger.make((options) => {
     const span = options.fiber.cache.span;
-    if (span === undefined) return;
     const { settings } = hub;
     const structured = Logger.formatStructured.log(options);
     const messages = Array.isArray(structured.message) ? structured.message : [structured.message];
@@ -231,8 +247,7 @@ const makeLogger = (hub: Hub) =>
     hub.emit({
       _tag: 'LogWritten',
       at: options.date.getTime(),
-      traceId: span.traceId,
-      spanId: span.spanId,
+      ...(span === undefined ? {} : { traceId: span.traceId, spanId: span.spanId }),
       level: structured.level,
       message: formatValue(
         messages.map((message) => formatValue(message, settings.valueLengthLimit)).join(' '),
@@ -240,7 +255,14 @@ const makeLogger = (hub: Hub) =>
       ),
       ...(structured.cause === undefined
         ? {}
-        : { cause: formatValue(structured.cause, settings.valueLengthLimit) }),
+        : {
+            cause: formatCause(
+              typeof structured.cause === 'string'
+                ? structured.cause
+                : formatValue(structured.cause, Number.POSITIVE_INFINITY),
+              settings.valueLengthLimit,
+            ),
+          }),
       annotations,
     });
   });
@@ -264,7 +286,7 @@ const makeConsoleLogger = (hub: Hub) =>
  * `EFFECT_DEBUG_VALUE_LENGTH_LIMIT` characters and `EFFECT_DEBUG_ATTRIBUTE_LIMIT` attributes per
  * span before any sink sees them.
  */
-const CaptureLayer = Layer.effectContext(
+export const CaptureLayer = Layer.effectContext(
   Effect.gen(function* () {
     const existing = yield* Effect.serviceOption(Capture);
     if (Option.isSome(existing)) return Context.make(Capture, existing.value);

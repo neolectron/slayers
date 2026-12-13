@@ -135,6 +135,7 @@ describe('one capture for both', () => {
     const store = Layer.succeed(TelemetryStore.TelemetryStore)({
       record: (entry) => entries.push(entry),
       snapshot: Effect.sync(() => TelemetryStore.snapshotOf(entries)),
+      persistent: true,
     });
 
     vi.spyOn(console, 'log').mockImplementation(() => undefined);

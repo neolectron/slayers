@@ -21,6 +21,7 @@ const arrayStore = () => {
   const layer = Layer.succeed(TelemetryStore.TelemetryStore)({
     record: (entry) => entries.push(entry),
     snapshot: Effect.sync(() => TelemetryStore.snapshotOf(entries)),
+    persistent: true,
   });
   return { entries, layer };
 };
@@ -75,6 +76,7 @@ describe('a custom TelemetryStore', () => {
     const failing = Layer.succeed(TelemetryStore.TelemetryStore)({
       record: () => undefined,
       snapshot: Effect.fail(new TelemetryStore.TelemetryStoreError({ cause: 'database down' })),
+      persistent: false,
     });
     const app = HttpRouter.toWebHandler(
       Layer.mergeAll(

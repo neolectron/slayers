@@ -14,7 +14,7 @@ export const decisionAttribute = 'tail_sampling.decision';
 export const followTailSampling = (record: Sink): Sink => {
   const dropped = new Set<string>();
   return (entry: TelemetryEntry) => {
-    if (dropped.has(entry.traceId)) return;
+    if (entry.traceId !== undefined && dropped.has(entry.traceId)) return;
     record(entry);
     if (entry._tag !== 'SpanEnded' || entry.attributes[decisionAttribute] !== 'drop') return;
     dropped.add(entry.traceId);

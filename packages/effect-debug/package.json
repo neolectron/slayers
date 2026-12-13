@@ -1,7 +1,7 @@
 {
   "name": "@slayers/effect-debug",
   "version": "0.1.0",
-  "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger, a live telemetry dashboard, and a CLI that maps your services for it.",
+  "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger, a live telemetry dashboard, an MCP server for agents, and a CLI that maps your services for it.",
   "author": "neolectron",
   "repository": {
     "type": "git",

@@ -9,6 +9,12 @@ export interface LiveTelemetryLog {
   readonly annotations: Readonly<Record<string, string>>;
 }
 
+/** A log in the runtime-wide log list: with its trace and span, when written inside one. */
+export interface LiveTelemetryLogRecord extends LiveTelemetryLog {
+  readonly traceId?: string;
+  readonly spanId?: string;
+}
+
 export interface LiveTelemetryEvent {
   readonly id: string;
   readonly timestamp: number;
@@ -25,6 +31,8 @@ export interface SpanFailure {
   readonly kind: 'error' | 'defect' | 'interruption';
   /** The error's `_tag`, for an `error` that has one: `OrderNotFound`… */
   readonly tag?: string;
+  /** The cause, as `Cause.pretty` prints it (stack traces included), for an `error` or a `defect`. */
+  readonly cause?: string;
 }
 
 export interface LiveTelemetrySpan {
@@ -78,6 +86,8 @@ export interface LiveTelemetrySnapshot {
   readonly completedTraces: ReadonlyArray<LiveTelemetryTrace>;
   readonly operations: ReadonlyArray<LiveTelemetryOperation>;
   readonly calls: ReadonlyArray<LiveTelemetryCall>;
+  /** The most recent logs, oldest first, those written outside any span included. */
+  readonly logs: ReadonlyArray<LiveTelemetryLogRecord>;
 }
 
 /** A telemetry store could not answer, such as a database that is down. */
@@ -88,5 +98,9 @@ export class TelemetryStoreError extends Data.TaggedError('TelemetryStoreError')
 /** Reads what the telemetry store retained: running traces and recently completed ones. */
 export class LiveTelemetry extends Context.Service<
   LiveTelemetry,
-  { readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, TelemetryStoreError> }
+  {
+    readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, TelemetryStoreError>;
+    /** Whether the store keeps it across restarts: `TelemetryStore`'s `persistent`. */
+    readonly persistent: boolean;
+  }
 >()('@slayers/effect-debug/LiveTelemetry') {}

@@ -149,7 +149,7 @@ describe('LiveTelemetryHttpLayer', () => {
 describe('why a span failed', () => {
   class OrderNotFound extends Data.TaggedError('OrderNotFound')<{}> {}
 
-  it('is recorded on the span: an error with its tag, a defect, an interruption', async () => {
+  it('is recorded on the span: an error with its tag and cause, a defect with its cause, an interruption', async () => {
     const snapshot = await Effect.gen(function* () {
       yield* new OrderNotFound().pipe(Effect.withSpan('error'), Effect.exit);
       yield* Effect.die('broken').pipe(Effect.withSpan('defect'), Effect.exit);
@@ -161,8 +161,12 @@ describe('why a span failed', () => {
     expect(
       snapshot.completedTraces.map((trace) => [trace.name, trace.spans[0]?.failure]).toReversed(),
     ).toEqual([
-      ['error', { kind: 'error', tag: 'OrderNotFound' }],
-      ['defect', { kind: 'defect' }],
+      [
+        'error',
+        { kind: 'error', tag: 'OrderNotFound', cause: expect.stringContaining('OrderNotFound') },
+      ],
+      // With the stack trace: where it broke.
+      ['defect', { kind: 'defect', cause: expect.stringMatching(/broken[\s\S]*at /) }],
       ['interruption', { kind: 'interruption' }],
       ['success', undefined],
     ]);

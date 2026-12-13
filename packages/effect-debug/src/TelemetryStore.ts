@@ -7,6 +7,7 @@ import { Config, Context, Duration, Effect, Layer } from 'effect';
 import {
   type LiveTelemetryEvent,
   type LiveTelemetryLog,
+  type LiveTelemetryLogRecord,
   type LiveTelemetrySnapshot,
   type LiveTelemetryTrace,
   type SpanFailure,
@@ -51,10 +52,11 @@ export type TelemetryEntry =
       readonly attributes: Readonly<Record<string, TelemetryValue>>;
     }
   | {
+      /** A log: with no `traceId` and `spanId` when written outside any span. */
       readonly _tag: 'LogWritten';
       readonly at: number;
-      readonly traceId: string;
-      readonly spanId: string;
+      readonly traceId?: string;
+      readonly spanId?: string;
       readonly level: string;
       readonly message: string;
       readonly cause?: string;
@@ -90,8 +92,13 @@ export class TelemetryStore extends Context.Service<
      * must return at once and never fail. Queue the entry; write it later (see `batched`).
      */
     readonly record: (entry: TelemetryEntry) => void;
-    /** What the dashboard shows. */
+    /** What the dashboard and the MCP server read. */
     readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, TelemetryStoreError>;
+    /**
+     * Whether what it keeps survives a restart of the program. The MCP server warns the agent when
+     * it does not: everything recorded before a restart (a `--watch` reload) is gone.
+     */
+    readonly persistent: boolean;
   }
 >()('@slayers/effect-debug/TelemetryStore') {}
 
@@ -112,6 +119,8 @@ export interface Retention {
   readonly attributeLimit: number;
   /** Distinct span names counted in the runtime service graph. */
   readonly operationLimit: number;
+  /** Most recent logs kept in the runtime-wide log list, inside spans or not. */
+  readonly logLimit: number;
 }
 
 interface MutableSpan {
@@ -196,6 +205,23 @@ export const makeAggregator = (retention: Retention) => {
     }
   >();
   const calls = new Map<string, { from: string; to: string; calls: number }>();
+  const logs: Array<LiveTelemetryLogRecord> = [];
+  let logCount = 0;
+
+  const recordLog = (entry: Extract<TelemetryEntry, { readonly _tag: 'LogWritten' }>) => {
+    if (retention.logLimit === 0) return;
+    logs.push({
+      id: `log:${logCount++}`,
+      timestamp: entry.at,
+      level: entry.level,
+      message: entry.message,
+      ...(entry.cause === undefined ? {} : { cause: entry.cause }),
+      annotations: entry.annotations,
+      ...(entry.traceId === undefined ? {} : { traceId: entry.traceId }),
+      ...(entry.spanId === undefined ? {} : { spanId: entry.spanId }),
+    });
+    if (logs.length > retention.logLimit) logs.splice(0, logs.length - retention.logLimit);
+  };
 
   const recordOperation = (trace: MutableTrace, span: MutableSpan, now: number) => {
     const name = operationName(span);
@@ -247,13 +273,15 @@ export const makeAggregator = (retention: Retention) => {
     completedTraces.splice(retention.historyLimit);
   };
 
-  const spanOf = (entry: { readonly traceId: string; readonly spanId: string }) => {
+  const spanOf = (entry: { readonly traceId?: string; readonly spanId?: string }) => {
+    if (entry.traceId === undefined || entry.spanId === undefined) return undefined;
     const trace = activeTraces.get(entry.traceId);
     const span = trace?.spans.get(entry.spanId);
     return trace === undefined || span === undefined ? undefined : { trace, span };
   };
 
-  const apply = (entry: TelemetryEntry) => {
+  /** Folds one entry in; returns the trace it completed, if it ended a root span. */
+  const apply = (entry: TelemetryEntry): LiveTelemetryTrace | undefined => {
     switch (entry._tag) {
       case 'SpanStarted': {
         prune(entry.at);
@@ -318,6 +346,7 @@ export const makeAggregator = (retention: Retention) => {
         return;
       }
       case 'LogWritten': {
+        recordLog(entry);
         const found = spanOf(entry);
         if (found === undefined || found.trace.retainedEntries >= retention.traceEntryLimit) return;
         found.span.logs.push({
@@ -346,16 +375,20 @@ export const makeAggregator = (retention: Retention) => {
         recordOperation(trace, span, entry.at);
         if (trace.rootSpanId !== entry.spanId) return;
         activeTraces.delete(entry.traceId);
+        const completed = serializeTrace(trace, entry.at);
         if (retention.historyLimit > 0) {
-          completedTraces.unshift({ retainedAt: entry.at, trace: serializeTrace(trace, entry.at) });
+          completedTraces.unshift({ retainedAt: entry.at, trace: completed });
         }
         prune(entry.at);
-        return;
+        return completed;
       }
       case 'TraceDiscarded': {
         activeTraces.delete(entry.traceId);
         const index = completedTraces.findIndex(({ trace }) => trace.traceId === entry.traceId);
         if (index >= 0) completedTraces.splice(index, 1);
+        for (let logIndex = logs.length - 1; logIndex >= 0; logIndex--) {
+          if (logs[logIndex]?.traceId === entry.traceId) logs.splice(logIndex, 1);
+        }
         return;
       }
     }
@@ -369,6 +402,7 @@ export const makeAggregator = (retention: Retention) => {
       completedTraces: completedTraces.map(({ trace }) => trace),
       operations: Array.from(operations.values(), (operation) => ({ ...operation })),
       calls: Array.from(calls.values(), (call) => ({ ...call })),
+      logs: [...logs],
     };
   };
 
@@ -383,6 +417,7 @@ const unbounded: Retention = {
   traceEntryLimit: 5_000,
   attributeLimit: 64,
   operationLimit: 1_000,
+  logLimit: 1_000,
 };
 
 /**
@@ -415,7 +450,8 @@ const duration = (name: string, fallback: Duration.Duration) =>
  * Keeps the entries in memory, bounded by `EFFECT_DEBUG_TRACE_LIMIT`,
  * `EFFECT_DEBUG_COMPLETED_TRACE_TTL`, `EFFECT_DEBUG_ACTIVE_TRACE_LIMIT`,
  * `EFFECT_DEBUG_ACTIVE_TRACE_TTL`, `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`,
- * `EFFECT_DEBUG_ATTRIBUTE_LIMIT` and `EFFECT_DEBUG_OPERATION_LIMIT`. The default store.
+ * `EFFECT_DEBUG_ATTRIBUTE_LIMIT`, `EFFECT_DEBUG_OPERATION_LIMIT` and `EFFECT_DEBUG_LOG_LIMIT`. The
+ * default store. Not `persistent`: a restart forgets everything.
  */
 export const memory = Layer.effect(
   TelemetryStore,
@@ -431,10 +467,14 @@ export const memory = Layer.effect(
       traceEntryLimit: yield* number('EFFECT_DEBUG_TRACE_ENTRY_LIMIT', 5_000, 1),
       attributeLimit: yield* number('EFFECT_DEBUG_ATTRIBUTE_LIMIT', 64, 0),
       operationLimit: yield* number('EFFECT_DEBUG_OPERATION_LIMIT', 1_000, 0),
+      logLimit: yield* number('EFFECT_DEBUG_LOG_LIMIT', 1_000, 0),
     });
     return {
-      record: aggregator.apply,
+      record: (entry) => {
+        aggregator.apply(entry);
+      },
       snapshot: Effect.sync(() => aggregator.snapshot(Date.now())),
+      persistent: false,
     };
   }),
 );
@@ -444,6 +484,8 @@ export interface BatchedOptions<WriteError, ReadError, R> {
   readonly write: (entries: ReadonlyArray<TelemetryEntry>) => Effect.Effect<void, WriteError, R>;
   /** Reads what the dashboard shows, typically `snapshotOf` the entries you read back. */
   readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, ReadError, R>;
+  /** Whether `write` keeps the entries across restarts (a database, a file). Default `true`. */
+  readonly persistent?: boolean;
   /** Entries waiting to be written at most; past it, new ones are dropped. Default 10 000. */
   readonly capacity?: number;
   /** How often waiting entries are written. Default one second. */
@@ -480,9 +522,10 @@ export const batched = <WriteError, ReadError, R>(
             ? Effect.void
             : Effect.logWarning(`Telemetry store queue full: dropped ${lost} entries`);
         if (batch.length === 0) return warnLost;
-        for (const entry of batch) {
-          writtenTraces.delete(entry.traceId);
-          writtenTraces.add(entry.traceId);
+        for (const { traceId } of batch) {
+          if (traceId === undefined) continue;
+          writtenTraces.delete(traceId);
+          writtenTraces.add(traceId);
         }
         // Keep the most recent ones: a set, in insertion order.
         for (const traceId of writtenTraces) {
@@ -524,6 +567,7 @@ export const batched = <WriteError, ReadError, R>(
           Effect.mapError((cause) => new TelemetryStoreError({ cause })),
           Effect.provideContext(context),
         ),
+        persistent: options.persistent ?? true,
       };
     }),
   );

@@ -283,13 +283,14 @@ The package exports these types (`ArchitectureGraph`, `ArchitectureService`, …
 Mount it elsewhere with `makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })`. Under the
 path:
 
-| URL                       | What                                                                |
-| ------------------------- | ------------------------------------------------------------------- |
-| `/`                       | The page.                                                           |
-| `/api/snapshot.json`      | Running and completed traces, operations and calls, from the store. |
-| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.         |
-| `/app/*`                  | The dashboard's modules and styles.                                 |
-| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.            |
+| URL                       | What                                                                 |
+| ------------------------- | -------------------------------------------------------------------- |
+| `/`                       | The page.                                                            |
+| `/api/snapshot.json`      | Running and completed traces, operations and calls, from the store.  |
+| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.          |
+| `/mcp`                    | The MCP server, for agents ([below](#mcp-the-same-data-for-agents)). |
+| `/app/*`                  | The dashboard's modules and styles.                                  |
+| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.             |
 
 Read the same data from code: `yield* (yield* LiveTelemetry.LiveTelemetry).snapshot`.
 
@@ -304,9 +305,69 @@ Read the same data from code: `yield* (yield* LiveTelemetry.LiveTelemetry).snaps
 | `EFFECT_DEBUG_ATTRIBUTE_LIMIT`     | `64`         | Attributes kept per span.                                  |
 | `EFFECT_DEBUG_VALUE_LENGTH_LIMIT`  | `4000`       | Characters kept per value.                                 |
 | `EFFECT_DEBUG_OPERATION_LIMIT`     | `1000`       | Span names counted for the runtime graph (4× that, calls). |
+| `EFFECT_DEBUG_LOG_LIMIT`           | `1000`       | Most recent logs kept, those outside any span included.    |
 
-The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`, and
-`EFFECT_DEBUG_OPERATION_LIMIT`, are the memory store's; another store decides what it keeps.
+The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`,
+`EFFECT_DEBUG_OPERATION_LIMIT` and `EFFECT_DEBUG_LOG_LIMIT` are the memory store's; another store
+decides what it keeps.
+
+### MCP: the same data, for agents
+
+`LiveTelemetryHttpLayer` also serves an MCP server (Streamable HTTP) at `/_debug/telemetry/mcp`.
+Nothing to add: the layers you already have serve it. Point your agent at it:
+
+```json
+{
+  "mcpServers": {
+    "my-app": { "type": "http", "url": "http://localhost:3000/_debug/telemetry/mcp" }
+  }
+}
+```
+
+The tools follow [Maple](https://github.com/MapleTechLabs/maple)'s (and Sentry's, SigNoz's): find,
+then read. They answer in text an agent reads at once, with the ids the other tools take.
+
+| Tool            | What it answers                                                                                                                                                        |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `overview`      | Start here: traces, failures, each operation's calls, failures, p50 and p95, the error groups, the latest failed traces.                                               |
+| `search_traces` | Traces by `since`, `status`, `span_name`, `error_tag`, `min_duration_ms`/`max_duration_ms`, `attribute_key`/`attribute_value`, `text`; `limit`, `offset`.              |
+| `inspect_trace` | One trace as the terminal prints it: spans, logs, events, and the cause with its stack trace where the failure started. `errors_only` for a big one.                   |
+| `inspect_span`  | One span in full: attributes, logs, events, failure.                                                                                                                   |
+| `search_logs`   | Logs by `since`, `min_level`, `search`, `trace_id`, `span_id`, `annotation_key`/`annotation_value`, those written outside any span included.                           |
+| `find_errors`   | Errors grouped by kind (an expected error with its `_tag`, a defect), span and message, with a stable `fingerprint`, counts, how many were handled, and sample traces. |
+| `error_detail`  | One group by `fingerprint`: the full cause, and its latest trace, failed spans only.                                                                                   |
+| `get_metrics`   | The program's Effect metrics, as they are now.                                                                                                                         |
+
+The agent's requests stay out of the telemetry, like the dashboard's.
+
+#### Events: the agent wakes up when the program fails
+
+The server offers [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md)
+(SEP-3415), by push (`events/stream`, no public URL needed) and poll. An agent subscribed to
+`trace.failed` gets each failure as it happens: you click around, a request breaks, and the agent
+already has the trace.
+
+| Event             | Arguments                                                            | Sent                                                                                    |
+| ----------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `trace.failed`    | `span_name`, `error_tag`, `include_handled`, `include_interruptions` | A trace whose root failed (a 500), or a defect anywhere, with its whole tree and cause. |
+| `log.written`     | `min_level` (`WARN`, `ERROR` default, `FATAL`), `search`             | A log at that level, inside a span or not.                                              |
+| `trace.completed` | `span_name`, `status`, `min_duration_ms`                             | Every trace that ends, or the slow ones.                                                |
+
+- **Whole traces.** A failure is sent when its trace ends, not span by span. A trace still running
+  10 seconds after a defect (a worker loop) is sent as it is, once.
+- **Repeats grouped.** The same failure again within 30 seconds is counted, then sent once more
+  with `repeated`: ten clicks on a broken button make two events, not ten.
+- **Expected errors caught by the program** (a 404 for a missing order) are not failures unless
+  `include_handled`.
+- **Cursors.** A client that reconnects gets what it missed. After a restart it is told that some
+  may be gone (`truncated`).
+
+The events come from the capture as it happens, whatever the store. In DeepSeek Harness, add the
+server under Settings › MCP events and subscribe a thread or an agent to `trace.failed`.
+
+With the memory store, `overview` warns the agent that a restart (a `--watch` reload) forgets
+everything; give a persistent store ([below](#where-the-data-lives)) to keep it. A store says
+whether it is with `persistent` (`batched` stores are, unless `persistent: false`).
 
 ### Tail sampling
 
@@ -336,8 +397,9 @@ To keep it elsewhere, give your own store:
 +Effect.provide(makeDebugLayer(MyTelemetryStore))
 ```
 
-A store has two members: `record(entry)`, called inside your requests, which must return at once,
-and `snapshot`, an effect the dashboard waits for. `TelemetryStore.batched` gives you both from a
+A store has three members: `record(entry)`, called inside your requests, which must return at once,
+`snapshot`, an effect the dashboard and the MCP tools wait for, and `persistent`, whether what it
+keeps survives a restart. `TelemetryStore.batched` gives you both from a
 write and a read, with the queueing done for you:
 
 ```ts

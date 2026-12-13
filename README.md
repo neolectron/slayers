@@ -4,12 +4,12 @@
 
 Small focused packages for [Effect](https://effect.website). Each one is a service or a layer you drop into your program. Extracted from real working production apps.
 
-| Package                                            | What you get                                                                                                          |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, quiet HTTP error logging, and a CLI that maps your services. |
-| [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                    |
-| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                |
-| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                        |
+| Package                                            | What you get                                                                                                                                    |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, an MCP server for agents, quiet HTTP error logging, and a CLI that maps your services. |
+| [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                                              |
+| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                                          |
+| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                                                  |
 
 ## Effect-debug
 
@@ -40,6 +40,8 @@ Help you and your agent observe and **debug Effect apps while building**.
    NodeRuntime.runMain,
  );
 ```
+
+**For your coding agent**, the same layer serves an MCP server at `/_debug/telemetry/mcp`: tools to search traces, logs, grouped errors and metrics, and [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) that wake the agent with the whole trace and stack as soon as a request fails, see [how](packages/effect-debug/README.md#mcp-the-same-data-for-agents).
 
 Bring your own storage layer to persist traces and logs if your app kills or reloads, see [how](packages/effect-debug/README.md#where-the-data-lives).
 

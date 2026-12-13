@@ -11,7 +11,8 @@ import { type Generated, Kysely, PGliteDialect } from 'kysely';
 interface TelemetryTables {
   readonly telemetry_entry: {
     readonly id: Generated<number>;
-    readonly trace_id: string;
+    /** `null` for a log written outside any span. */
+    readonly trace_id: string | null;
     readonly at: number;
     /** The entry, as JSON: entries are plain data, saved as they are. */
     readonly entry: string;
@@ -30,10 +31,16 @@ export interface KyselyTelemetryStoreOptions {
   readonly keep?: Duration.Input;
   /** Traces the dashboard shows. Default 200. */
   readonly traces?: number;
+  /** Logs written outside any span read back. Default 1 000. */
+  readonly logs?: number;
 }
 
 /** `TelemetryStore.batched` writing into, and reading back from, one table. */
-const store = ({ keep = Duration.days(7), traces = 200 }: KyselyTelemetryStoreOptions) =>
+const store = ({
+  keep = Duration.days(7),
+  traces = 200,
+  logs = 1_000,
+}: KyselyTelemetryStoreOptions) =>
   TelemetryStore.batched({
     write: (entries) =>
       Effect.gen(function* () {
@@ -42,7 +49,7 @@ const store = ({ keep = Duration.days(7), traces = 200 }: KyselyTelemetryStoreOp
           .insertInto('telemetry_entry')
           .values(
             entries.map((entry) => ({
-              trace_id: entry.traceId,
+              trace_id: entry.traceId ?? null,
               at: entry.at,
               entry: JSON.stringify(entry),
             })),
@@ -53,24 +60,34 @@ const store = ({ keep = Duration.days(7), traces = 200 }: KyselyTelemetryStoreOp
           .where('at', '<', Date.now() - Duration.toMillis(keep))
           .$call(db.execute);
       }),
-    // The entries of the most recent traces, in the order they were recorded.
+    // The entries of the most recent traces and the most recent logs outside any span, in the
+    // order they were recorded.
     snapshot: Effect.gen(function* () {
       const db = yield* TelemetryDatabase;
       const recent = db
         .selectFrom('telemetry_entry')
         .select('trace_id')
+        .where('trace_id', 'is not', null)
         .groupBy('trace_id')
         .orderBy((eb) => eb.fn.max('id'), 'desc')
         .limit(traces);
-      const rows = yield* db
+      const traced = yield* db
         .selectFrom('telemetry_entry')
-        .select('entry')
+        .select(['id', 'entry'])
         .where('trace_id', 'in', recent)
-        .orderBy('id')
+        .$call(db.execute);
+      const spanless = yield* db
+        .selectFrom('telemetry_entry')
+        .select(['id', 'entry'])
+        .where('trace_id', 'is', null)
+        .orderBy('id', 'desc')
+        .limit(logs)
         .$call(db.execute);
       return TelemetryStore.snapshotOf(
-        rows.map((row) => JSON.parse(row.entry) as TelemetryStore.TelemetryEntry),
-        { historyLimit: traces },
+        [...traced, ...spanless]
+          .toSorted((left, right) => left.id - right.id)
+          .map((row) => JSON.parse(row.entry) as TelemetryStore.TelemetryEntry),
+        { historyLimit: traces, logLimit: logs },
       );
     }),
   });
@@ -85,10 +102,12 @@ const database = ({ dataDir }: KyselyTelemetryStoreOptions) =>
         await pglite.exec(`
           CREATE TABLE IF NOT EXISTS telemetry_entry (
             id serial PRIMARY KEY,
-            trace_id text NOT NULL,
+            trace_id text,
             at double precision NOT NULL,
             entry text NOT NULL
           );
+          -- Logs outside any span have no trace: databases created before they were kept.
+          ALTER TABLE telemetry_entry ALTER COLUMN trace_id DROP NOT NULL;
           CREATE INDEX IF NOT EXISTS telemetry_entry_trace_id ON telemetry_entry (trace_id);
         `);
         return new Kysely<TelemetryTables>({ dialect: new PGliteDialect({ pglite }) });

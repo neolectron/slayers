@@ -331,10 +331,10 @@ const makePrettySink = (state: DevTreeState, flushMs: number) => {
     });
 
   /** A log outside any visible span (one the capture never saw, or `spanPattern` hides): a line. */
-  const writeLog = (log: LogEntry) =>
+  const writeLog = (log: LogEntry & { readonly traceId: string }) =>
     state.write({
       traceId: log.traceId,
-      spanId: log.spanId,
+      spanId: log.spanId ?? '',
       status: log.level === 'ERROR' || log.level === 'FATAL' ? 'failure' : 'success',
       text: `\n${formatLog(state, log)}`,
       plainText: `\n${formatLog({ ...state, useColors: false }, log)}`,
@@ -353,6 +353,8 @@ const makePrettySink = (state: DevTreeState, flushMs: number) => {
   };
 
   const sink: Sink = (entry) => {
+    // A log outside any span: the console logger prints it, with Effect's pretty logger.
+    if (entry.traceId === undefined) return;
     const open = traces.get(entry.traceId);
     if (open !== undefined) open.dirty = true;
     switch (entry._tag) {
@@ -397,8 +399,10 @@ const makePrettySink = (state: DevTreeState, flushMs: number) => {
         return;
       }
       case 'LogWritten': {
-        const span = traces.get(entry.traceId)?.spans.get(entry.spanId);
-        if (span?.node === undefined) writeLog(entry);
+        const { traceId } = entry;
+        if (traceId === undefined) return;
+        const span = traces.get(traceId)?.spans.get(entry.spanId ?? '');
+        if (span?.node === undefined) writeLog({ ...entry, traceId });
         else span.node.entries.push({ _tag: 'Log', log: entry });
         return;
       }
