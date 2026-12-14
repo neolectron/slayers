@@ -116,9 +116,27 @@ What it shows:
 - **Root spans**, newest first, with the ones still running on top, each with its duration (amber
   from 250 ms, red from 1 s) and, when it failed, what failed (`OrderNotFound`, `Defect`). A new
   trace replays as it completes. Hover or focus one to preview it; click it to replay it.
+- **The traces filter**, above the list: clauses that must all hold, each shown as a chip you can
+  remove, and a clause it can't read shown as a warning chip, never silently ignored.
+
+  | Clause                               | Keeps the traces                                     |
+  | ------------------------------------ | ---------------------------------------------------- |
+  | `duration>=500ms` (`> >= < <= = !=`) | by duration: `150us`, `500ms`, `2s`, `1m`            |
+  | `status:error`, `status!=ok`         | `ok`, `error` or `running`                           |
+  | `error:OrderNotFound`                | with a span failed with that tag (`Defect`…)         |
+  | `span~Orders`, `span!~Policy`        | with (or without) a span whose name contains it      |
+  | `name:"GET /orders/1"`               | whose root is named so                               |
+  | `http.route=/orders/:id`, `attr.k~v` | with a span whose attribute is (contains) that value |
+  | `kysely`                             | with the word in a span name                         |
+
+  `:` is `=`, `~` contains, `!~` doesn't; text compares ignore case; quote a value with spaces.
+
 - **Where it broke**: a failed trace names the span its failure started in (the failed span none of
   whose children failed) and its error, in the header. One click selects that span, marked
-  `origin` in the waterfall, and opens its cause with the stack trace.
+  `origin` in the waterfall, and opens its cause with the stack trace. **Copy prompt**, there or
+  on any failed span's cause, copies a prompt that hands the failure to your coding agent: the
+  trace, the path to the span, its attributes, the cause, its logs, and how to read more from the
+  MCP server.
 - **The trace's anatomy**: a bar under its name splits its time by column (each span's own time,
   less its children's), in the columns' colors.
 - **The replay**: play, pause, auto-replay (with a 500 ms countdown between loops), 0.5× to 4×,
@@ -126,19 +144,23 @@ What it shows:
   one of 20 s both take 6 to 30 s at 1×.
 - **The span waterfall**, indented by depth and edged in its column's color, with each span's
   progress during the replay, its outcome and error tag, its duration and own time (hover it) and,
-  one click away, its cause and logs (annotations and causes included).
+  one click away, its cause and logs (annotations and causes included). **Find a span** (`F`) by
+  name, error tag or attribute: the other rows fade, the paths to the matches stay, `Enter` and
+  `⇧Enter` step through them. Fold a span's children with its chevron or `←`/`→`: a folded row
+  says how many it hides; a span the search finds shows even under a fold.
 - **The service graph**: one node per service or program the trace touched, in columns taken
   from the span names (see below), the calls between them as curves that a dot travels along as
   the replay reaches them, and each node's totals since the server started. Nodes that run at the
   same time share a row. The eye button reveals every node discovered since the server started:
   the services seen built (with `ServiceMap.observe`) and every node a span ran in. The trace's
   nodes stay on top, the others show faint, joined by their dependencies and the calls seen
-  before. The more spans arrive, the more of the app shows. Drag a column by its handle to
+  before. The more spans arrive, the more of the app shows. The calls seen flow along the edges
+  as moving dots, faster on the busier ones (not under reduced motion). Drag a column by its handle to
   reorder the columns; hide a node from its card, its right-click menu or its span's eye. These
   choices are kept in `localStorage`. Zoom, fit and pan (drag the background).
 - **Search** (`/`) over services, methods and spans, which also filters the graph.
 - **Keyboard**: `J`/`K` previous and next trace, `⇧J`/`⇧K` previous and next span, `Space`
-  play or pause, `R` auto-replay, `O` the selected span's logs, `Esc` close, `Ctrl+/` (`⌘/`) the
+  play or pause, `R` auto-replay, `O` the selected span's logs, `F` find a span, `←`/`→` fold, `Esc` close, `Ctrl+/` (`⌘/`) the
   list of shortcuts.
 
 It follows the system's light or dark theme and reduced-motion setting: with reduced motion a

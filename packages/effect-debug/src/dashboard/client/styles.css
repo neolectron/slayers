@@ -1679,3 +1679,160 @@ button {
   flex-direction: column;
   gap: 8px;
 }
+
+/* --- Span search and folding ------------------------------------------------------------------- */
+
+.span-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.span-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+}
+.span-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+.span-search-count {
+  font-size: 12px;
+}
+.span-search .btn:first-of-type svg {
+  rotate: 180deg;
+}
+.span-row.faded {
+  opacity: 0.35;
+}
+.span-row.match .cell-name .truncate {
+  border-radius: 3px;
+  background: color-mix(in oklab, oklch(0.85 0.17 95) 45%, transparent);
+}
+.span-row.current-match {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.fold {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 36px;
+  padding: 0;
+  border-radius: 0;
+  color: var(--muted-foreground);
+}
+.fold svg {
+  transition: rotate 150ms var(--ease);
+}
+.fold svg.folded {
+  rotate: -90deg;
+}
+.fold-count {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+/* --- Copy prompt -------------------------------------------------------------------------------- */
+
+.copy-prompt.copied {
+  border-color: color-mix(in oklab, var(--success-strong) 50%, transparent);
+  color: var(--success-text);
+}
+.span-failure .copy-prompt {
+  margin-left: auto;
+}
+
+/* --- Trace filter ------------------------------------------------------------------------------- */
+
+.trace-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.trace-filter-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--input, var(--border));
+  border-radius: 8px;
+  outline: none;
+  background: var(--background);
+  color: inherit;
+  font-size: 12px;
+}
+.trace-filter-input:focus-visible {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent);
+}
+.trace-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 4px 0 8px;
+  border-radius: 9999px;
+  background: var(--secondary);
+  font-size: 11px;
+}
+.filter-chip.warning {
+  border: 1px dashed var(--destructive);
+  background: color-mix(in oklab, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+}
+.filter-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.filter-chip-remove:hover {
+  background: color-mix(in oklab, var(--foreground) 12%, transparent);
+}
+
+/* --- Edge traffic ------------------------------------------------------------------------------- */
+
+/* The calls seen flow along an edge as dots, one every 24 px, ten gaps per lap. */
+.edge path.edge-flow {
+  stroke: var(--foreground);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 0.1 23.9;
+  opacity: 0.45;
+  animation: edge-flow linear infinite;
+}
+@keyframes edge-flow {
+  to {
+    stroke-dashoffset: -240;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .edge path.edge-flow {
+    animation: none;
+  }
+}

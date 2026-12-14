@@ -49,3 +49,39 @@ export const FocusElement = Command.make(
       element?.scrollIntoView({ block: 'nearest' });
     }),
 );
+
+/** Scrolls the element `selector` finds into view, leaving the focus where it is. */
+export const ScrollIntoView = Command.make(
+  'ScrollIntoView',
+  { args: { selector: Schema.String } },
+  ({ selector }) =>
+    Effect.sync(() => {
+      document.querySelector<HTMLElement>(selector)?.scrollIntoView({ block: 'nearest' });
+    }),
+);
+
+/**
+ * Copies a span's prompt: the Clipboard API, else a selected text area (a page served over plain
+ * HTTP on another host has no Clipboard API). Answers `CopiedPrompt` once it is copied.
+ */
+export const CopyPrompt = Command.make(
+  'CopyPrompt',
+  { args: { spanId: Schema.String, text: Schema.String } },
+  ({ spanId, text }) =>
+    Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
+      Effect.catch(() =>
+        Effect.sync(() => {
+          const area = document.createElement('textarea');
+          area.value = text;
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.append(area);
+          area.select();
+          document.execCommand('copy');
+          area.remove();
+        }),
+      ),
+      Effect.as(Msg.CopiedPrompt({ spanId })),
+      Effect.orElseSucceed(() => Msg.CopiedPrompt({ spanId })),
+    ),
+);

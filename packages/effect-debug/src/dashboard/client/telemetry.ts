@@ -178,6 +178,8 @@ export interface GraphEdge {
   readonly playbackEndMs: number;
   /** A call seen in an earlier trace, not in the one on screen. */
   readonly dormant?: true;
+  /** Calls seen along it since the server started, when revealed: its traffic. */
+  readonly calls?: number;
 }
 
 export interface EdgeGeometry {
@@ -1591,3 +1593,317 @@ export const laneDragLayout = (
       : overBox.left - box.left;
   return { over: overGroup, translate };
 };
+
+// --- Span search and folding --------------------------------------------------------------------
+
+/** Whether a span matches a search: its name, error tag or an attribute, case-insensitively. */
+export const spanMatches = (span: TelemetrySpan, query: string) => {
+  const needle = query.trim().toLowerCase();
+  if (needle === '') return false;
+  return (
+    span.name.toLowerCase().includes(needle) ||
+    (failureLabelOf(span.failure)?.toLowerCase().includes(needle) ?? false) ||
+    Object.entries(span.attributes).some(
+      ([key, value]) =>
+        key.toLowerCase().includes(needle) || String(value).toLowerCase().includes(needle),
+    )
+  );
+};
+
+/**
+ * The spans a search finds, in trace order, and the ones it keeps bright: the matches and their
+ * ancestors, so a match is never shown out of its path. Empty query: nothing searched.
+ */
+export const buildSpanSearch = (trace: TelemetryTrace | null, query: string) => {
+  const matches =
+    query.trim() === '' ? [] : (trace?.spans ?? []).filter((span) => spanMatches(span, query));
+  const byId = new Map(trace?.spans.map((span) => [span.spanId, span]) ?? []);
+  const kept = new Set<string>();
+  for (const match of matches) {
+    let current: TelemetrySpan | undefined = match;
+    while (current !== undefined && !kept.has(current.spanId)) {
+      kept.add(current.spanId);
+      current = current.parentSpanId === undefined ? undefined : byId.get(current.parentSpanId);
+    }
+  }
+  return {
+    active: query.trim() !== '',
+    matchIds: matches.map((span) => span.spanId),
+    keptIds: kept as ReadonlySet<string>,
+  };
+};
+
+/** How many spans sit under each span, for the `(+N)` of a folded row. */
+export const buildDescendantCounts = (
+  trace: TelemetryTrace | null,
+): ReadonlyMap<string, number> => {
+  const children = new Map<string, Array<string>>();
+  for (const span of trace?.spans ?? []) {
+    if (span.parentSpanId === undefined) continue;
+    const list = children.get(span.parentSpanId) ?? [];
+    list.push(span.spanId);
+    children.set(span.parentSpanId, list);
+  }
+  const counts = new Map<string, number>();
+  const count = (spanId: string): number => {
+    const known = counts.get(spanId);
+    if (known !== undefined) return known;
+    const total = (children.get(spanId) ?? []).reduce((sum, child) => sum + 1 + count(child), 0);
+    counts.set(spanId, total);
+    return total;
+  };
+  for (const span of trace?.spans ?? []) count(span.spanId);
+  return counts;
+};
+
+/**
+ * The rows the waterfall shows: every span but those under a folded one. A span the search finds
+ * is shown even under a fold, with its path, so a search never hides its own results.
+ */
+export const visibleSpansOf = (
+  trace: TelemetryTrace | null,
+  folded: ReadonlySet<string>,
+  keptIds: ReadonlySet<string> = new Set(),
+): ReadonlyArray<TelemetrySpan> => {
+  const byId = new Map(trace?.spans.map((span) => [span.spanId, span]) ?? []);
+  const hidden = (span: TelemetrySpan) => {
+    if (keptIds.has(span.spanId)) return false;
+    let parentId = span.parentSpanId;
+    while (parentId !== undefined) {
+      if (folded.has(parentId)) return true;
+      parentId = byId.get(parentId)?.parentSpanId;
+    }
+    return false;
+  };
+  return (trace?.spans ?? []).filter((span) => !hidden(span));
+};
+
+// --- Trace filter syntax ------------------------------------------------------------------------
+
+export interface TraceFilterClause {
+  /** The token as typed, and its place among the tokens: removing the chip removes it. */
+  readonly raw: string;
+  readonly index: number;
+  readonly label: string;
+  readonly test: (trace: TelemetryTrace) => boolean;
+}
+
+export interface TraceFilterWarning {
+  readonly raw: string;
+  readonly index: number;
+  readonly reason: string;
+}
+
+/** Splits a filter into tokens on spaces, a `"quoted value"` kept whole. */
+export const tokenizeTraceFilter = (text: string): ReadonlyArray<string> =>
+  [...text.matchAll(/(?:[^\s"]+|"[^"]*")+/g)].map((match) => match[0]);
+
+const unquote = (value: string) => value.replaceAll('"', '');
+
+const durationOf = (value: string): number | undefined => {
+  const match = /^(\d+(?:\.\d+)?)(ms|s|us|µs|m)?$/.exec(value.trim().toLowerCase());
+  if (match?.[1] === undefined) return undefined;
+  const amount = Number(match[1]);
+  switch (match[2]) {
+    case 's':
+      return amount * 1000;
+    case 'm':
+      return amount * 60_000;
+    case 'us':
+    case 'µs':
+      return amount / 1000;
+    default:
+      return amount;
+  }
+};
+
+const compare = (op: string, left: number, right: number) => {
+  switch (op) {
+    case '>':
+      return left > right;
+    case '>=':
+      return left >= right;
+    case '<':
+      return left < right;
+    case '<=':
+      return left <= right;
+    case '!=':
+      return left !== right;
+    default:
+      return left === right;
+  }
+};
+
+/** A text comparison: `~` contains, `!=` and `!~` negate, else equal; case-insensitive. */
+const textTest = (op: string, value: string) => {
+  const needle = value.toLowerCase();
+  return (candidate: string) => {
+    const hay = candidate.toLowerCase();
+    if (op === '~') return hay.includes(needle);
+    if (op === '!~') return !hay.includes(needle);
+    if (op === '!=') return hay !== needle;
+    return hay === needle;
+  };
+};
+
+const statusValues: Readonly<Record<string, TelemetryTrace['status']>> = {
+  ok: 'success',
+  success: 'success',
+  error: 'failure',
+  failure: 'failure',
+  failed: 'failure',
+  running: 'running',
+};
+
+/**
+ * Parses the traces filter. Clauses are `key op value` with `op` among `>= <= > < = != : ~ !~`:
+ * `duration>=500ms`, `status:error`, `error:OrderNotFound`, `span~orders`, `name:"GET /"`,
+ * `attr.http.route=/orders/:id` (or any other key: an attribute of any span). A word alone matches
+ * the trace or span names. Every clause must hold. A clause it can't read is a warning, not ignored.
+ */
+export const parseTraceFilter = (
+  text: string,
+): {
+  readonly clauses: ReadonlyArray<TraceFilterClause>;
+  readonly warnings: ReadonlyArray<TraceFilterWarning>;
+} => {
+  const clauses: Array<TraceFilterClause> = [];
+  const warnings: Array<TraceFilterWarning> = [];
+  tokenizeTraceFilter(text).forEach((raw, index) => {
+    const match = /^([A-Za-z_@][\w.@/-]*?)(>=|<=|!=|!~|>|<|=|:|~)(.*)$/.exec(raw);
+    const warn = (reason: string) => warnings.push({ raw, index, reason });
+    const add = (label: string, test: (trace: TelemetryTrace) => boolean) =>
+      clauses.push({ raw, index, label, test });
+    if (match === null) {
+      const word = unquote(raw).toLowerCase();
+      add(
+        `“${unquote(raw)}”`,
+        (trace) =>
+          trace.name.toLowerCase().includes(word) ||
+          trace.spans.some((span) => span.name.toLowerCase().includes(word)),
+      );
+      return;
+    }
+    const [, rawKey = '', rawOp = '', rawValue = ''] = match;
+    const key = rawKey.toLowerCase();
+    const op = rawOp === ':' ? '=' : rawOp;
+    const value = unquote(rawValue);
+    if (value === '') return warn('a value is missing');
+    if (key === 'duration' || key === 'dur') {
+      const ms = durationOf(value);
+      if (ms === undefined) return warn('a duration reads like 500ms, 2s or 150us');
+      if (op === '~' || op === '!~') return warn('compare durations with > >= < <= = !=');
+      return add(`duration ${op} ${formatDuration(ms)}`, (trace) =>
+        compare(op, trace.durationMs, ms),
+      );
+    }
+    if (key === 'status') {
+      const status = statusValues[value.toLowerCase()];
+      if (status === undefined) return warn('status is ok, error or running');
+      if (op !== '=' && op !== '!=') return warn('status takes = or !=');
+      return add(
+        `status ${op === '=' ? 'is' : 'is not'} ${status === 'failure' ? 'error' : status === 'success' ? 'ok' : status}`,
+        (trace) => (op === '=' ? trace.status === status : trace.status !== status),
+      );
+    }
+    if (['>', '>=', '<', '<='].includes(op)) return warn(`${rawKey} is compared with = != : ~ !~`);
+    const test = textTest(op, value);
+    const negated = op === '!=' || op === '!~';
+    const some =
+      (values: (trace: TelemetryTrace) => ReadonlyArray<string>) => (trace: TelemetryTrace) =>
+        negated ? values(trace).every(test) : values(trace).some(test);
+    if (key === 'error' || key === 'tag') {
+      return add(
+        `error ${op} ${value}`,
+        some((trace) => trace.spans.flatMap((span) => failureLabelOf(span.failure) ?? [])),
+      );
+    }
+    if (key === 'span') {
+      return add(
+        `span ${op} ${value}`,
+        some((trace) => trace.spans.map((span) => span.name)),
+      );
+    }
+    if (key === 'name') return add(`name ${op} ${value}`, (trace) => test(trace.name));
+    const attribute = rawKey.startsWith('attr.') ? rawKey.slice('attr.'.length) : rawKey;
+    return add(
+      `${attribute} ${op} ${value}`,
+      some((trace) =>
+        trace.spans.flatMap((span) =>
+          attribute in span.attributes ? [String(span.attributes[attribute])] : [],
+        ),
+      ),
+    );
+  });
+  return { clauses, warnings };
+};
+
+/** The filter without its `index`-th token: what a chip's × leaves. */
+export const removeTraceFilterToken = (text: string, index: number) =>
+  tokenizeTraceFilter(text)
+    .filter((_, position) => position !== index)
+    .join(' ');
+
+// --- Copy as prompt -----------------------------------------------------------------------------
+
+/**
+ * A prompt that hands a failure to a coding agent: where it broke, the path to it, the cause and
+ * the logs, and how to read more over MCP.
+ */
+export const buildErrorPrompt = (trace: TelemetryTrace, span: TelemetrySpan, mcpUrl: string) => {
+  const byId = new Map(trace.spans.map((candidate) => [candidate.spanId, candidate]));
+  const path: Array<string> = [];
+  let current: TelemetrySpan | undefined = span;
+  while (current !== undefined) {
+    path.unshift(current.name);
+    current = current.parentSpanId === undefined ? undefined : byId.get(current.parentSpanId);
+  }
+  const logs = span.logs ?? [];
+  return [
+    'Fix this failure in my Effect program.',
+    '',
+    `Trace: ${trace.name} (${trace.traceId}), ${formatDuration(trace.durationMs)}`,
+    `Failed in: ${span.name} (${failureLabelOf(span.failure) ?? 'failed'})`,
+    `Path: ${path.join(' → ')}`,
+    ...(Object.keys(span.attributes).length > 0
+      ? [
+          'Attributes:',
+          ...Object.entries(span.attributes).map(([key, value]) => `  ${key} = ${String(value)}`),
+        ]
+      : []),
+    ...(span.failure?.cause === undefined ? [] : ['', 'Cause:', span.failure.cause]),
+    ...(logs.length > 0
+      ? ['', 'Logs in this span:', ...logs.map((log) => `  ${log.level} ${log.message}`)]
+      : []),
+    '',
+    `More, from the effect-debug MCP server at ${mcpUrl}: inspect_trace { "trace_id": "${trace.traceId}" }, find_errors, error_detail.`,
+  ].join('\n');
+};
+
+// --- Edge traffic -------------------------------------------------------------------------------
+
+/** How many calls went along each edge between two nodes, from the runtime calls. */
+export const buildEdgeTraffic = (
+  nodes: ReadonlyArray<GraphNode>,
+  calls: ReadonlyArray<RuntimeCall>,
+): ReadonlyMap<string, number> => {
+  const nodeIdBySpanName = new Map<string, string>();
+  for (const node of nodes) {
+    for (const name of node.spanNames) {
+      if (!nodeIdBySpanName.has(name)) nodeIdBySpanName.set(name, node.id);
+    }
+  }
+  const traffic = new Map<string, number>();
+  for (const call of calls) {
+    const from = nodeIdBySpanName.get(call.from);
+    const to = nodeIdBySpanName.get(call.to);
+    if (from === undefined || to === undefined || from === to) continue;
+    const key = `${from}\n${to}`;
+    traffic.set(key, (traffic.get(key) ?? 0) + call.calls);
+  }
+  return traffic;
+};
+
+/** One lap of the traffic along an edge: busier edges flow faster, from 6 s down to 0.8 s. */
+export const trafficLapMs = (calls: number) =>
+  Math.round(Math.max(800, 6000 / Math.log2(calls + 2)));

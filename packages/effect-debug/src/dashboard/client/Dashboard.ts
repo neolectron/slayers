@@ -12,7 +12,13 @@ import * as Subscription from 'effect/ui/Subscription';
 import * as Html from 'effect/ui/html/Html';
 import * as HtmlSubscription from 'effect/ui/html/HtmlSubscription';
 import { TelemetryApi } from './api.ts';
-import { FocusElement, LoadServiceGraph, SavePreference } from './commands.ts';
+import {
+  CopyPrompt,
+  FocusElement,
+  LoadServiceGraph,
+  SavePreference,
+  ScrollIntoView,
+} from './commands.ts';
 import {
   type DashboardModel,
   Msg,
@@ -38,10 +44,12 @@ import {
   type RuntimeCall,
   type TelemetryTrace,
   clampGroupingDepth,
+  buildErrorPrompt,
   collectArrivals,
   defaultGrouping,
   laneDragLayout,
   mergeTraces,
+  removeTraceFilterToken,
   replayLoopDelayMs,
   replayVisualDurationMs,
   storageKeys,
@@ -196,7 +204,17 @@ const pollServiceGraph = Subscription.make(
 
 type SaveCommand = ReturnType<typeof SavePreference.make>;
 
-const replayableTraces = (model: DashboardModel) => model.completedTraces;
+/** The traces J and K step through: those the filter keeps. */
+const replayableTraces = (model: DashboardModel) => derive(model).filteredTraces;
+
+/** Where the dashboard's MCP server is: `/mcp` on the debug server serving this page. */
+const mcpUrl = () =>
+  typeof document === 'undefined' ? '/mcp' : new URL('mcp', document.baseURI).href;
+
+const copiedReset = (spanId: string) =>
+  Subscription.make('copiedReset', [spanId], () =>
+    Stream.fromEffect(Effect.sleep('1500 millis').pipe(Effect.as(Msg.ClearedCopied()))),
+  );
 
 const traceById = (model: DashboardModel, traceId: string) =>
   model.completedTraces.find((trace) => trace.traceId === traceId);
@@ -330,6 +348,11 @@ export const Dashboard = Html.component({
       groupingMenuOpen: false,
       reveal: '',
       fitToken: '',
+      spanQuery: '',
+      matchCursor: -1,
+      foldedSpanIds: new Set(),
+      traceFilter: '',
+      copiedSpanId: null,
     }).run(LoadServiceGraph.make()),
   update: ($, msg) => {
     const model = $.model;
@@ -487,6 +510,53 @@ export const Dashboard = Html.component({
         return replayStep([{ type: 'SELECT_SPAN', spanId: msg.spanId }]);
       case 'ToggledSpanLogs':
         return replayStep([{ type: 'TOGGLE_SPAN', spanId: msg.spanId }]);
+      case 'ChangedSpanQuery':
+        return $.evolve({ spanQuery: msg.query, matchCursor: -1 });
+      case 'SteppedSpanMatch': {
+        const matches = derive(model).spanSearch.matchIds;
+        if (matches.length === 0) return model;
+        const cursor =
+          model.matchCursor < 0
+            ? msg.direction > 0
+              ? 0
+              : matches.length - 1
+            : (model.matchCursor + msg.direction + matches.length) % matches.length;
+        const spanId = matches[cursor];
+        if (spanId === undefined) return model;
+        return replayStep([{ type: 'SELECT_SPAN', spanId }], { ...model, matchCursor: cursor }).run(
+          Command.asNoop(
+            ScrollIntoView.make({ selector: `[data-span-id=${JSON.stringify(spanId)}]` }),
+          ),
+        );
+      }
+      case 'PressedFindKey':
+        return $.run(Command.asNoop(FocusElement.make({ selector: '[data-span-search]' })));
+      case 'ToggledFold':
+      case 'FoldedSpan': {
+        const folded = new Set(model.foldedSpanIds);
+        const fold = msg._tag === 'FoldedSpan' ? msg.fold : !folded.has(msg.spanId);
+        // Only a span with children folds.
+        if (fold && (derive(model).descendantCounts.get(msg.spanId) ?? 0) === 0) return model;
+        if (fold === folded.has(msg.spanId)) return model;
+        if (fold) folded.add(msg.spanId);
+        else folded.delete(msg.spanId);
+        return $.evolve({ foldedSpanIds: folded });
+      }
+      case 'ChangedTraceFilter':
+        return $.evolve({ traceFilter: msg.text });
+      case 'RemovedTraceFilterToken':
+        return $.evolve({ traceFilter: removeTraceFilterToken(model.traceFilter, msg.index) });
+      case 'ClickedCopyPrompt': {
+        const span = trace?.spans.find((candidate) => candidate.spanId === msg.spanId);
+        if (!trace || !span) return model;
+        return $.run(
+          CopyPrompt.make({ spanId: span.spanId, text: buildErrorPrompt(trace, span, mcpUrl()) }),
+        );
+      }
+      case 'CopiedPrompt':
+        return $.evolve({ copiedSpanId: msg.spanId });
+      case 'ClearedCopied':
+        return $.evolve({ copiedSpanId: null });
       case 'ClickedErrorOrigin':
         // Selected, its cause open, its row in view and focused.
         return replayStep(
@@ -499,7 +569,8 @@ export const Dashboard = Html.component({
           ),
         );
       case 'MovedSpanFocus': {
-        const spans = trace?.spans ?? [];
+        // Through the rows shown: a folded span's children are skipped.
+        const spans = derive(model).visibleSpans;
         if (spans.length === 0) return model;
         const current = spans.findIndex(
           (span) => span.spanId === (model.replay.hoveredSpanId ?? model.replay.selectedSpanId),
@@ -676,6 +747,7 @@ export const Dashboard = Html.component({
                 { key: ' ', message: Msg.PressedSpace() },
                 { key: 'r', shift: false, message: Msg.PressedAutoReplayKey() },
                 { key: 'o', shift: false, message: Msg.OpenedSelectedSpanLogs() },
+                { key: 'f', shift: false, message: Msg.PressedFindKey() },
               ]
             : []),
           ...(replay.openedSpanId !== null
@@ -695,6 +767,7 @@ export const Dashboard = Html.component({
         ),
       isWaitingToLoop(replay.mode) && loopDelay(replay.replayKey, model.reduceMotion),
       ...[...replay.shakingNodeIds].map((nodeId) => shake(replay.replayKey, nodeId)),
+      model.copiedSpanId !== null && copiedReset(model.copiedSpanId),
     ];
   },
   view: (h, model) => {
@@ -717,7 +790,7 @@ export const Dashboard = Html.component({
       .attr('data-ready', '')
       .children(
         header(h, model, derived),
-        traceToolbar(h, derived, search),
+        traceToolbar(h, model, derived, search),
         h.main
           .class('workspace')
           .style({ '--split-x': `${model.split.x}%`, '--split-y': `${model.split.y}%` })

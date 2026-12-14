@@ -8,6 +8,15 @@ import {
   type TelemetrySpan,
   type TelemetryTrace,
   assignLanes,
+  buildDescendantCounts,
+  buildEdgeTraffic,
+  buildErrorPrompt,
+  buildSpanSearch,
+  parseTraceFilter,
+  removeTraceFilterToken,
+  tokenizeTraceFilter,
+  trafficLapMs,
+  visibleSpansOf,
   buildAnatomy,
   buildSelfTimes,
   durationToneOf,
@@ -894,5 +903,181 @@ describe('the trace anatomy', () => {
     expect(hueOf('Orders')).not.toBe(hueOf('Policy'));
     expect(hueOf('Orders')).toBeGreaterThanOrEqual(0);
     expect(hueOf('Orders')).toBeLessThan(360);
+  });
+});
+
+describe('span search and folding', () => {
+  it('finds spans by name, attribute or error, and keeps their paths bright', () => {
+    const search = buildSpanSearch(orderTrace, 'KYSELY');
+    expect(search.matchIds).toEqual(['sql']);
+    expect([...search.keptIds].toSorted()).toEqual(['find', 'get', 'http', 'sql']);
+    expect(buildSpanSearch(orderTrace, '/orders/:id').matchIds).toEqual(['http']);
+    expect(buildSpanSearch(orderTrace, '  ')).toEqual({
+      active: false,
+      matchIds: [],
+      keptIds: new Set(),
+    });
+    const failed: TelemetryTrace = {
+      ...orderTrace,
+      spans: [
+        span('a', 'A.run', 0, 5, undefined, { failure: { kind: 'error', tag: 'OrderNotFound' } }),
+      ],
+    };
+    expect(buildSpanSearch(failed, 'notfound').matchIds).toEqual(['a']);
+  });
+
+  it('counts descendants and hides those of a folded span, but never a search result', () => {
+    expect(Object.fromEntries(buildDescendantCounts(orderTrace))).toMatchObject({
+      http: 5,
+      get: 4,
+      find: 1,
+      sql: 0,
+    });
+    const ids = (spans: ReadonlyArray<TelemetrySpan>) => spans.map((candidate) => candidate.spanId);
+    expect(ids(visibleSpansOf(orderTrace, new Set(['get'])))).toEqual(['http', 'get']);
+    expect(ids(visibleSpansOf(orderTrace, new Set(['find'])))).toEqual([
+      'http',
+      'get',
+      'policy',
+      'find',
+      'policy2',
+    ]);
+    const kept = buildSpanSearch(orderTrace, 'kysely').keptIds;
+    expect(ids(visibleSpansOf(orderTrace, new Set(['get']), kept))).toEqual([
+      'http',
+      'get',
+      'find',
+      'sql',
+    ]);
+  });
+});
+
+describe('the traces filter', () => {
+  const failed: TelemetryTrace = {
+    ...orderTrace,
+    traceId: 'failed',
+    name: 'GET /boom',
+    status: 'failure',
+    durationMs: 1500,
+    spans: [
+      span('x', 'GET', 0, 1500, undefined, {
+        kind: 'server',
+        status: 'failure',
+        attributes: { 'http.route': '/boom' },
+      }),
+      span('y', 'Sack.carry', 10, 5, 'x', {
+        status: 'failure',
+        failure: { kind: 'error', tag: 'OrderNotFound' },
+      }),
+    ],
+  };
+  const traces = [orderTrace, failed];
+  const kept = (text: string) => {
+    const { clauses } = parseTraceFilter(text);
+    return traces
+      .filter((trace) => clauses.every((clause) => clause.test(trace)))
+      .map((trace) => trace.traceId);
+  };
+
+  it('reads durations, statuses, errors, span and trace names, attributes and words', () => {
+    expect(kept('duration>=1s')).toEqual(['failed']);
+    expect(kept('duration<500ms')).toEqual(['t']);
+    expect(kept('dur>99999us')).toEqual(['t', 'failed']);
+    expect(kept('status:error')).toEqual(['failed']);
+    expect(kept('status!=error')).toEqual(['t']);
+    expect(kept('error:ordernotfound')).toEqual(['failed']);
+    expect(kept('span~Policy')).toEqual(['t']);
+    expect(kept('span!~Policy')).toEqual(['failed']);
+    expect(kept('name:"GET /orders/1"')).toEqual(['t']);
+    expect(kept('http.route=/boom')).toEqual(['failed']);
+    expect(kept('attr.http.route=/orders/:id')).toEqual(['t']);
+    expect(kept('kysely')).toEqual(['t']);
+    // Every clause holds.
+    expect(kept('status:error span~Policy')).toEqual([]);
+    expect(kept('')).toEqual(['t', 'failed']);
+  });
+
+  it('says what it could not read, and labels what it did', () => {
+    const { clauses, warnings } = parseTraceFilter(
+      'duration>=fast status:meh span>3 kysely duration>2s',
+    );
+    expect(warnings.map((warning) => [warning.index, warning.raw])).toEqual([
+      [0, 'duration>=fast'],
+      [1, 'status:meh'],
+      [2, 'span>3'],
+    ]);
+    expect(clauses.map((clause) => [clause.index, clause.label])).toEqual([
+      [3, '“kysely”'],
+      [4, 'duration > 2.00s'],
+    ]);
+  });
+
+  it('keeps quoted values whole, and removes one token for a chip', () => {
+    expect(tokenizeTraceFilter('name:"GET /orders" status:ok')).toEqual([
+      'name:"GET /orders"',
+      'status:ok',
+    ]);
+    expect(removeTraceFilterToken('name:"GET /orders" status:ok kysely', 1)).toBe(
+      'name:"GET /orders" kysely',
+    );
+  });
+});
+
+describe('copy as prompt', () => {
+  it('hands the failure to an agent: where, the path, attributes, cause, logs and MCP', () => {
+    const trace: TelemetryTrace = {
+      ...orderTrace,
+      traceId: 'abc',
+      name: 'GET /boom',
+      durationMs: 2,
+      spans: [
+        span('x', 'GET /boom', 0, 2),
+        span('y', 'Sack.carry', 0, 1, 'x', {
+          status: 'failure',
+          attributes: { 'order.id': 42 },
+          failure: { kind: 'defect', cause: 'Error: the sack has a hole\n    at main.ts:142' },
+          logs: [{ id: 'l', timestamp: 0, level: 'ERROR', message: 'boom', annotations: {} }],
+        }),
+      ],
+    };
+    const prompt = buildErrorPrompt(trace, trace.spans[1]!, 'http://127.0.0.1:4242/mcp');
+    expect(prompt).toBe(
+      [
+        'Fix this failure in my Effect program.',
+        '',
+        'Trace: GET /boom (abc), 2.0ms',
+        'Failed in: Sack.carry (Defect)',
+        'Path: GET /boom → Sack.carry',
+        'Attributes:',
+        '  order.id = 42',
+        '',
+        'Cause:',
+        'Error: the sack has a hole\n    at main.ts:142',
+        '',
+        'Logs in this span:',
+        '  ERROR boom',
+        '',
+        'More, from the effect-debug MCP server at http://127.0.0.1:4242/mcp: inspect_trace { "trace_id": "abc" }, find_errors, error_detail.',
+      ].join('\n'),
+    );
+  });
+});
+
+describe('edge traffic', () => {
+  it('sums the calls between two nodes, and flows faster the busier', () => {
+    const nodes = [
+      { id: 'a', name: 'A', domain: '', spanNames: ['A.get', 'A.list'], methods: [] },
+      { id: 'b', name: 'B', domain: '', spanNames: ['B.find'], methods: [] },
+    ];
+    const traffic = buildEdgeTraffic(nodes, [
+      { from: 'A.get', to: 'B.find', calls: 3 },
+      { from: 'A.list', to: 'B.find', calls: 2 },
+      { from: 'A.get', to: 'A.list', calls: 9 },
+      { from: 'A.get', to: 'Z.nope', calls: 1 },
+    ]);
+    expect([...traffic]).toEqual([['a\nb', 5]]);
+    expect(trafficLapMs(0)).toBe(6000);
+    expect(trafficLapMs(5)).toBeLessThan(trafficLapMs(1));
+    expect(trafficLapMs(1_000_000)).toBe(800);
   });
 });

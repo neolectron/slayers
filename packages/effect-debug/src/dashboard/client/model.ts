@@ -28,6 +28,11 @@ import {
   buildArchitectureSearchOptions,
   buildDiscoveredNodeIds,
   buildDormantEdges,
+  buildDescendantCounts,
+  buildEdgeTraffic,
+  buildSpanSearch,
+  parseTraceFilter,
+  visibleSpansOf,
   buildGraph,
   buildHighlightedNodeIds,
   buildHighlightedSpanIds,
@@ -107,6 +112,15 @@ export interface DashboardModel {
   readonly reveal: string;
   /** Changes to ask the graph to fit; empty while nothing should fit. */
   readonly fitToken: string;
+  /** The waterfall's search, and the match Enter last stepped to (-1: none yet). */
+  readonly spanQuery: string;
+  readonly matchCursor: number;
+  /** Waterfall rows whose children are folded away. */
+  readonly foldedSpanIds: ReadonlySet<string>;
+  /** The traces list's filter, as typed: `duration>=500ms status:error …`. */
+  readonly traceFilter: string;
+  /** The span whose prompt was just copied, for a moment of "Copied". */
+  readonly copiedSpanId: string | null;
 }
 
 export const Msg = UiSchema.TaggedEnum({
@@ -139,6 +153,16 @@ export const Msg = UiSchema.TaggedEnum({
   FocusedSpan: { spanId: Schema.String },
   ToggledSpanLogs: { spanId: Schema.String },
   ClickedErrorOrigin: { spanId: Schema.String },
+  ChangedSpanQuery: { query: Schema.String },
+  SteppedSpanMatch: { direction: Schema.Finite },
+  PressedFindKey: {},
+  ToggledFold: { spanId: Schema.String },
+  FoldedSpan: { spanId: Schema.String, fold: Schema.Boolean },
+  ChangedTraceFilter: { text: Schema.String },
+  RemovedTraceFilterToken: { index: Schema.Finite },
+  ClickedCopyPrompt: { spanId: Schema.String },
+  CopiedPrompt: { spanId: Schema.String },
+  ClearedCopied: {},
   MovedSpanFocus: { direction: Schema.Finite },
   OpenedSelectedSpanLogs: {},
   PressedEscape: {},
@@ -279,13 +303,23 @@ const discoveryStage = memo(
       };
     }
     const discovered = buildDiscoveredNodeIds(stage.graphNodes, operations, graph.builtNodeIds);
+    // Revealed, the edges carry their traffic: once per pair of nodes, on its first edge.
+    const traffic = buildEdgeTraffic(stage.graphNodes, calls);
+    const flowing = new Set<string>();
+    const withTraffic = (edge: GraphEdge): GraphEdge => {
+      const key = `${edge.from}\n${edge.to}`;
+      const count = traffic.get(key);
+      if (count === undefined || flowing.has(key)) return edge;
+      flowing.add(key);
+      return Object.assign({}, edge, { calls: count });
+    };
     return {
       shownNodeIds: new Set([...stage.traceNodeIds, ...discovered]),
       seenSpanNames: new Set([...traceSpanNames, ...operations.map((operation) => operation.name)]),
       edges: [
         ...stage.edges,
         ...buildDormantEdges(stage.graphNodes, calls, stage.edges, graph.edges),
-      ],
+      ].map(withTraffic),
     };
   },
 );
@@ -336,6 +370,30 @@ const filterStage = memo(
 );
 
 const nodeStatsOf = memo(buildNodeStats);
+
+/** The waterfall's rows: folded, searched. */
+const waterfallStage = memo(
+  (trace: TelemetryTrace | null, folded: ReadonlySet<string>, query: string) => {
+    const spanSearch = buildSpanSearch(trace, query);
+    return {
+      spanSearch,
+      descendantCounts: buildDescendantCounts(trace),
+      visibleSpans: visibleSpansOf(trace, folded, spanSearch.keptIds),
+    };
+  },
+);
+
+/** The traces the filter keeps, and what it could not read. */
+const traceFilterStage = memo((traces: ReadonlyArray<TelemetryTrace>, text: string) => {
+  const parsed = parseTraceFilter(text);
+  return {
+    traceFilter: parsed,
+    filteredTraces:
+      parsed.clauses.length === 0
+        ? traces
+        : traces.filter((trace) => parsed.clauses.every((clause) => clause.test(trace))),
+  };
+});
 
 /** The trace read through its columns: where each span's time went, and where it broke. */
 const anatomyStage = memo(
@@ -416,6 +474,8 @@ export const derive = (model: DashboardModel) => {
     seenSpanNames: discovery.seenSpanNames,
     ...filtered,
     ...anatomyStage(trace, traceData.nodeOf, laneNodes),
+    ...waterfallStage(trace, model.foldedSpanIds, model.spanQuery),
+    ...traceFilterStage(model.completedTraces, model.traceFilter),
     nodeStats: nodeStatsOf(traceData.graphNodes, model.operations),
     capturedLogCount: capturedLogs(model.completedTraces),
     drawnEdges: drawEdges(discovery.edges, model.measured),

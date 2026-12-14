@@ -27,6 +27,7 @@ import {
   spanBarGeometry,
   spanCompletionStatus,
   spanDepth,
+  trafficLapMs,
   visibleMethodsOf,
 } from './telemetry.ts';
 
@@ -134,6 +135,8 @@ const shortcutRows: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
   ['Play / pause replay', ['Space']],
   ['Toggle auto-replay', ['R']],
   ['Open selected span logs', ['O']],
+  ['Find a span (Enter: next match)', ['F']],
+  ['Fold / unfold a span', ['←', '→']],
   ['Close shortcuts or span logs', ['Esc']],
 ];
 
@@ -232,28 +235,50 @@ const anatomyBar = (h: H, derived: Derived) =>
       ),
     );
 
+/** Copies a fix prompt for a failed span: where, the path, the cause, the logs, and MCP. */
+const copyPromptButton = (h: H, model: DashboardModel, spanId: string) => {
+  const copied = model.copiedSpanId === spanId;
+  return h.button
+    .class('btn', 'outline', 'sm', 'copy-prompt', copied && 'copied')
+    .attrs({
+      type: 'button',
+      title: 'Copy a prompt that hands this failure to your coding agent',
+      'data-copy-prompt': spanId,
+    })
+    .on('click', Msg.ClickedCopyPrompt({ spanId }))
+    .children(icon(h, copied ? 'check' : 'copy', { size: 14 }), copied ? 'Copied' : 'Copy prompt');
+};
+
 /** Where the trace broke: one click selects that span and opens its cause. */
-const errorCallout = (h: H, derived: Derived) => {
+const errorCallout = (h: H, model: DashboardModel, derived: Derived) => {
   const origin = derived.errorOrigin;
   if (origin === undefined) return null;
   const label = failureLabelOf(origin.failure) ?? 'Failed';
-  return h.button
-    .class('error-callout')
-    .attrs({
-      type: 'button',
-      title: 'Show where it failed',
-      'data-error-origin': origin.spanId,
-    })
-    .on('click', Msg.ClickedErrorOrigin({ spanId: origin.spanId }))
-    .children(
-      icon(h, 'circleX', { size: 14 }),
-      h.span.children('Failed in '),
-      h.span.class('mono', 'truncate').children(origin.name),
-      h.span.class('badge', 'destructive', 'mono').children(label),
-    );
+  return [
+    h.button
+      .class('error-callout')
+      .attrs({
+        type: 'button',
+        title: 'Show where it failed',
+        'data-error-origin': origin.spanId,
+      })
+      .on('click', Msg.ClickedErrorOrigin({ spanId: origin.spanId }))
+      .children(
+        icon(h, 'circleX', { size: 14 }),
+        h.span.children('Failed in '),
+        h.span.class('mono', 'truncate').children(origin.name),
+        h.span.class('badge', 'destructive', 'mono').children(label),
+      ),
+    copyPromptButton(h, model, origin.spanId),
+  ];
 };
 
-export const traceToolbar = (h: H, derived: Derived, search: View.Input<Msg, never>) => {
+export const traceToolbar = (
+  h: H,
+  model: DashboardModel,
+  derived: Derived,
+  search: View.Input<Msg, never>,
+) => {
   const trace = derived.trace;
   return h.section.class('trace-toolbar').children(
     h.div.class('trace-toolbar-main').children(
@@ -274,7 +299,7 @@ export const traceToolbar = (h: H, derived: Derived, search: View.Input<Msg, nev
           ),
         anatomyBar(h, derived),
       ),
-      errorCallout(h, derived),
+      errorCallout(h, model, derived),
       trace &&
         (trace.status === 'failure'
           ? badge(h, 'destructive', 'Error')
@@ -409,7 +434,7 @@ const replayBar = (
 };
 
 /** What a row opens: the cause it failed with, then its logs. */
-const spanLogs = (h: H, span: TelemetrySpan) =>
+const spanLogs = (h: H, model: DashboardModel, span: TelemetrySpan) =>
   h.div
     .key(`${span.spanId}:logs`)
     .class('span-logs')
@@ -427,6 +452,7 @@ const spanLogs = (h: H, span: TelemetrySpan) =>
                 h.span
                   .class('badge', 'destructive', 'mono')
                   .children(failureLabelOf(span.failure) ?? 'Failed'),
+                copyPromptButton(h, model, span.spanId),
               ),
             h.pre.class('log-cause').children(span.failure.cause),
           ),
@@ -497,13 +523,26 @@ const spanRow = (
   const failure = failureLabelOf(span.failure);
   const duration = span.durationMs ?? 0;
   const selfTime = derived.selfTimes.get(span.spanId) ?? duration;
+  const descendants = derived.descendantCounts.get(span.spanId) ?? 0;
+  const folded = model.foldedSpanIds.has(span.spanId);
+  const search = derived.spanSearch;
+  const matched = search.matchIds.includes(span.spanId);
+  const faded = search.active && !search.keptIds.has(span.spanId);
+  const currentMatch = matched && search.matchIds[model.matchCursor] === span.spanId;
   const geometry = spanBarGeometry(span, trace);
   const depth = spanDepth(span, derived.spansById);
   const status = running ? 'running' : (completion ?? 'pending');
   return [
     h.div
       .key(span.spanId)
-      .class('span-row', origin && 'origin')
+      .class(
+        'span-row',
+        origin && 'origin',
+        faded && 'faded',
+        matched && 'match',
+        currentMatch && 'current-match',
+      )
+      .attrs({ 'data-span-row': span.spanId, 'data-span-match': matched ? '' : undefined })
       .style(columnStyle(derived.columnOfSpan(span.spanId)))
       .children(
         h.button
@@ -518,6 +557,19 @@ const spanRow = (
           })
           .on('click', Msg.ToggledNode({ nodeId }))
           .children(icon(h, hidden ? 'eye' : 'eyeOff', { size: 14 })),
+        descendants > 0
+          ? h.button
+              .class('btn', 'ghost', 'fold')
+              .attrs({
+                type: 'button',
+                title: folded ? `Unfold its ${descendants} spans` : 'Fold its spans',
+                'aria-label': folded ? `Unfold ${span.name}` : `Fold ${span.name}`,
+                'aria-expanded': folded ? 'false' : 'true',
+                'data-fold-for': span.spanId,
+              })
+              .on('click', Msg.ToggledFold({ spanId: span.spanId }))
+              .children(icon(h, 'chevronDown', { size: 14, className: folded ? 'folded' : '' }))
+          : h.span.class('fold').attr('aria-hidden', 'true'),
         h.button
           .class(
             'span-button',
@@ -530,7 +582,7 @@ const spanRow = (
             type: 'button',
             'aria-disabled': details ? undefined : 'true',
             'aria-expanded': details ? (open ? 'true' : 'false') : undefined,
-            'aria-keyshortcuts': 'ArrowUp ArrowDown Enter',
+            'aria-keyshortcuts': 'ArrowUp ArrowDown ArrowLeft ArrowRight Enter',
             'data-span-id': span.spanId,
             'data-span-replay-status': status,
           })
@@ -544,6 +596,8 @@ const spanRow = (
             ({ key }) => {
               if (key === 'ArrowDown') return Msg.MovedSpanFocus({ direction: 1 });
               if (key === 'ArrowUp') return Msg.MovedSpanFocus({ direction: -1 });
+              if (key === 'ArrowLeft') return Msg.FoldedSpan({ spanId: span.spanId, fold: true });
+              if (key === 'ArrowRight') return Msg.FoldedSpan({ spanId: span.spanId, fold: false });
               if ((key === 'Enter' || key === ' ') && details) {
                 return Msg.ToggledSpanLogs({ spanId: span.spanId });
               }
@@ -558,6 +612,11 @@ const spanRow = (
               .children(
                 statusIcon(h, running ? 'running' : completion, span.name, 14),
                 h.span.class('mono', 'truncate').children(span.name),
+                folded &&
+                  h.span
+                    .class('fold-count', 'muted', 'tabular')
+                    .attr('data-fold-count', String(descendants))
+                    .children(`(+${descendants})`),
                 origin &&
                   h.span
                     .class('badge', 'destructive', 'origin-chip')
@@ -597,7 +656,7 @@ const spanRow = (
             ),
           ),
       ),
-    open && spanLogs(h, span),
+    open && spanLogs(h, model, span),
   ];
 };
 
@@ -617,6 +676,7 @@ export const replayPanel = (h: H, model: DashboardModel, derived: Derived, frame
   }
   return h.section.class('panel', 'replay-panel').children(
     replayBar(h, model, derived, trace, frame),
+    spanSearchBar(h, model, derived),
     h.div
       .class('span-list')
       .attr('data-followed-running-span', frame.followedRunningSpanId ?? '')
@@ -626,8 +686,69 @@ export const replayPanel = (h: H, model: DashboardModel, derived: Derived, frame
       .children(
         h.div
           .class('span-list-content')
-          .children(trace.spans.flatMap((span) => spanRow(h, model, derived, frame, trace, span))),
+          .children(
+            derived.visibleSpans.flatMap((span) => spanRow(h, model, derived, frame, trace, span)),
+          ),
       ),
+  );
+};
+
+/** Finds spans in the waterfall: the others fade, their paths stay; Enter steps to the next. */
+const spanSearchBar = (h: H, model: DashboardModel, derived: Derived) => {
+  const { matchIds, active } = derived.spanSearch;
+  const position = model.matchCursor + 1;
+  return h.div.class('span-search').children(
+    icon(h, 'search', { size: 14, className: 'muted' }),
+    h.input
+      .class('span-search-input')
+      .attrs({
+        type: 'search',
+        placeholder: 'Find a span: name, error or attribute',
+        'aria-label': 'Find a span',
+        'aria-keyshortcuts': 'F',
+        spellcheck: 'false',
+        autocomplete: 'off',
+        'data-span-search': '',
+      })
+      .value(model.spanQuery)
+      .on('input', ({ value }) => Msg.ChangedSpanQuery({ query: value }))
+      .on(
+        'keydown',
+        ({ key, shift }) => {
+          if (key === 'Enter') return Msg.SteppedSpanMatch({ direction: shift ? -1 : 1 });
+          if (key === 'Escape') return Msg.ChangedSpanQuery({ query: '' });
+          return undefined;
+        },
+        { preventDefault: true },
+      ),
+    active &&
+      h.span
+        .class('span-search-count', 'muted', 'tabular')
+        .attr('data-span-search-count', '')
+        .children(
+          matchIds.length === 0
+            ? 'No match'
+            : model.matchCursor < 0
+              ? `${matchIds.length} match${matchIds.length === 1 ? '' : 'es'}`
+              : `${position} / ${matchIds.length}`,
+        ),
+    active &&
+      matchIds.length > 0 && [
+        iconButton(h, {
+          name: 'chevronDown',
+          label: 'Previous match',
+          variant: 'ghost',
+          size: 'icon-xs',
+          message: Msg.SteppedSpanMatch({ direction: -1 }),
+        }),
+        iconButton(h, {
+          name: 'chevronDown',
+          label: 'Next match',
+          variant: 'ghost',
+          size: 'icon-xs',
+          message: Msg.SteppedSpanMatch({ direction: 1 }),
+        }),
+      ],
   );
 };
 
@@ -741,6 +862,18 @@ const edgesLayer = (h: H, model: DashboardModel, derived: Derived) =>
           })
           .children(
             h.path.attrs({ d: edge.path, fill: 'none' }),
+            // Revealed, the calls seen flow along the edge: busier, faster.
+            model.replay.revealAll &&
+              !model.reduceMotion &&
+              (edge.calls ?? 0) > 0 &&
+              h.path
+                .class('edge-flow')
+                .attrs({
+                  d: edge.path,
+                  fill: 'none',
+                  'data-edge-traffic': String(edge.calls),
+                })
+                .style({ animationDuration: `${trafficLapMs(edge.calls ?? 0)}ms` }),
             playback.isActive &&
               h.circle
                 .class('edge-dot')
@@ -1232,6 +1365,61 @@ export const traceList = (
         ),
       );
 
+/** The traces filter: `duration>=500ms status:error …`, each clause a chip, each typo a warning. */
+const traceFilterBar = (h: H, model: DashboardModel, derived: Derived) => {
+  const { clauses, warnings } = derived.traceFilter;
+  const chips = [
+    ...clauses.map((clause) => ({ index: clause.index, label: clause.label, warning: undefined })),
+    ...warnings.map((warning) => ({
+      index: warning.index,
+      label: warning.raw,
+      warning: warning.reason,
+    })),
+  ].toSorted((left, right) => left.index - right.index);
+  return h.div.class('trace-filter').children(
+    h.input
+      .class('trace-filter-input', 'mono')
+      .attrs({
+        type: 'search',
+        placeholder: 'Filter: duration>=500ms status:error span~Orders',
+        'aria-label': 'Filter traces',
+        spellcheck: 'false',
+        autocomplete: 'off',
+        title:
+          'Clauses, all of which must hold: duration>=500ms · status:error|ok|running · error:OrderNotFound · span~Orders · name:"GET /" · http.route=/orders/:id · a word',
+        'data-trace-filter': '',
+      })
+      .value(model.traceFilter)
+      .on('input', ({ value }) => Msg.ChangedTraceFilter({ text: value })),
+    chips.length > 0 &&
+      h.div.class('trace-filter-chips').children(
+        chips.map((chip) =>
+          h.span
+            .key(`chip:${chip.index}`)
+            .class('filter-chip', chip.warning !== undefined && 'warning')
+            .attrs({
+              title: chip.warning ?? undefined,
+              'data-filter-chip': chip.warning === undefined ? 'clause' : 'warning',
+            })
+            .children(
+              chip.warning !== undefined && icon(h, 'circleX', { size: 12 }),
+              h.span.class('mono').children(chip.label),
+              h.button
+                .class('filter-chip-remove')
+                .attrs({ type: 'button', 'aria-label': `Remove ${chip.label}` })
+                .on('click', Msg.RemovedTraceFilterToken({ index: chip.index }))
+                .children(icon(h, 'x', { size: 10 })),
+            ),
+        ),
+        clauses.length > 0 &&
+          h.span
+            .class('muted', 'small', 'tabular')
+            .attr('data-filter-count', '')
+            .children(`${derived.filteredTraces.length} of ${model.completedTraces.length}`),
+      ),
+  );
+};
+
 export const tracesPanel = (h: H, model: DashboardModel, derived: Derived) => {
   const selectedSpan =
     derived.trace?.spans.find((span) => span.spanId === model.replay.selectedSpanId) ?? null;
@@ -1247,12 +1435,13 @@ export const tracesPanel = (h: H, model: DashboardModel, derived: Derived) => {
             badge(h, 'secondary', String(model.completedTraces.length)),
           ),
       ),
+    traceFilterBar(h, model, derived),
     h.div
       .class('trace-list')
       .children(
         h.lazy(
           traceList,
-          model.completedTraces,
+          derived.filteredTraces,
           model.activeTraces,
           derived.trace?.traceId ?? null,
           model.replay.selectedTraceId,

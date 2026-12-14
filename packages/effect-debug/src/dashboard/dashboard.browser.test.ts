@@ -679,6 +679,112 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
       await chrome.evaluate(`document.querySelectorAll('[data-dormant], g.edge.dormant').length`),
     ).toBe(0);
 
+    // Find a span (F): the others fade, their path stays; Enter selects the match.
+    await chrome.send('Emulation.setEmulatedMedia', { features: [] });
+    await chrome.evaluate(`document.activeElement?.blur()`);
+    await chrome.press('f');
+    await chrome.waitFor(`document.activeElement?.hasAttribute('data-span-search')`);
+    await chrome.send('Input.insertText', { text: 'kysely' });
+    await chrome.waitFor(`document.querySelectorAll('[data-span-match]').length === 1`);
+    const rowNames = (selector: string) =>
+      chrome.evaluate<Array<string>>(
+        `[...document.querySelectorAll('${selector}')].map((row) => row.querySelector('[data-span-id] .truncate').textContent)`,
+      );
+    expect(await rowNames('.span-row.faded')).toEqual(['Policy.order:read']);
+    expect(
+      await chrome.evaluate(`document.querySelector('[data-span-search-count]').textContent`),
+    ).toBe('1 match');
+    await chrome.press('Enter');
+    await chrome.waitFor(
+      `document.querySelector('[data-selected-span] .strong')?.textContent === 'kysely.execute'`,
+    );
+    expect(
+      await chrome.evaluate(`document.querySelector('[data-span-search-count]').textContent`),
+    ).toBe('1 / 1');
+    await chrome.press('Escape');
+    await chrome.waitFor(`!document.querySelector('.span-row.faded')`);
+
+    // Fold with the keyboard (←, →) or the chevron: a folded row says how many it hides.
+    const rows = `document.querySelectorAll('[data-span-row]').length`;
+    expect(await chrome.evaluate(rows)).toBe(5);
+    await chrome.evaluate(
+      `[...document.querySelectorAll('[data-span-id]')].find((b) => b.textContent.startsWith('Orders.get')).focus()`,
+    );
+    await chrome.press('ArrowLeft');
+    await chrome.waitFor(`${rows} === 2`);
+    expect(await chrome.evaluate(`document.querySelector('[data-fold-count]').textContent`)).toBe(
+      '(+3)',
+    );
+    await chrome.press('ArrowRight');
+    await chrome.waitFor(`${rows} === 5`);
+    await chrome.click(
+      '[data-fold-for]:not([aria-label^="Fold GET"]):not([aria-label^="Fold Orders.get"])',
+    );
+    await chrome.waitFor(`${rows} === 4`);
+    expect(await rowNames('[data-span-row]')).not.toContain('kysely.execute');
+    await chrome.click('[data-fold-for][aria-expanded="false"]');
+    await chrome.waitFor(`${rows} === 5`);
+
+    // The traces filter: each clause a chip, a typo a warning chip, × removes either.
+    const traceNames = `[...document.querySelectorAll('[data-trace-id] .trace-name')].map((e) => e.textContent)`;
+    await chrome.click('[data-trace-filter]');
+    await chrome.send('Input.insertText', { text: 'status:error duration>=fast' });
+    await chrome.waitFor(`document.querySelector('[data-filter-chip="warning"]')`);
+    expect(await chrome.evaluate(traceNames)).toEqual(['GET /boom']);
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('[data-filter-chip]')].map((c) => c.dataset.filterChip + ' ' + c.textContent)`,
+      ),
+    ).toEqual(['clause status is error', 'warning duration>=fast']);
+    expect(await chrome.evaluate(`document.querySelector('[data-filter-count]').textContent`)).toBe(
+      '1 of 3',
+    );
+    await chrome.click('[data-filter-chip="warning"] button');
+    await chrome.waitFor(`!document.querySelector('[data-filter-chip="warning"]')`);
+    expect(await chrome.evaluate(`document.querySelector('[data-trace-filter]').value`)).toBe(
+      'status:error',
+    );
+
+    // Copy as prompt: the failure, its path, its cause and the MCP server, on the clipboard.
+    await chrome.send('Browser.grantPermissions', {
+      origin: new URL(dashboard).origin,
+      permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+    });
+    await chrome.click('[data-trace-id]');
+    await chrome.hover('[data-trace-title]');
+    await chrome.waitFor(
+      `document.querySelector('[data-trace-title]').textContent === 'GET /boom'`,
+    );
+    await chrome.click('.trace-toolbar [data-copy-prompt]');
+    await chrome.waitFor(
+      `document.querySelector('.trace-toolbar [data-copy-prompt]').textContent === 'Copied'`,
+    );
+    const prompt = await chrome.evaluate<string>(`navigator.clipboard.readText()`);
+    expect(prompt).toContain('Failed in: Orders.boom (OrderNotFound)');
+    expect(prompt).toContain('Path: GET → Orders.boom');
+    expect(prompt).toContain(`${new URL(dashboard).origin}/mcp`);
+    await chrome.waitFor(
+      `document.querySelector('.trace-toolbar [data-copy-prompt]').textContent === 'Copy prompt'`,
+      3000,
+    );
+    await chrome.click('[data-filter-chip="clause"] button');
+    await chrome.waitFor(`document.querySelectorAll('[data-trace-id]').length === 3`);
+
+    // Revealed, the calls seen flow along the edges; under reduced motion they don't.
+    await chrome.click('[data-trace-id]:nth-child(3)');
+    await chrome.hover('[data-trace-title]');
+    await chrome.click('button[aria-label="Reveal every node discovered so far"]');
+    await chrome.waitFor(`document.querySelector('path.edge-flow[data-edge-traffic]')`);
+    expect(
+      await chrome.evaluate(
+        `getComputedStyle(document.querySelector('path.edge-flow')).animationName`,
+      ),
+    ).toBe('edge-flow');
+    await chrome.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    await chrome.waitFor(`!document.querySelector('path.edge-flow')`);
+
     expect(chrome.errors).toEqual([]);
     expect(mountedInMs).toBeLessThan(5000);
   }, 60_000);
