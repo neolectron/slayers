@@ -115,6 +115,6 @@ const database = ({ dataDir }: KyselyTelemetryStoreOptions) =>
     ),
   );
 
-/** Give it to `makeDebugLayer` or `LiveTelemetry.makeLiveTelemetryLayer`. */
+/** Give it to `makeDebugLayer` or `Dashboard.make`. */
 export const layer = (options: KyselyTelemetryStoreOptions) =>
   store(options).pipe(Layer.provide(database(options)));

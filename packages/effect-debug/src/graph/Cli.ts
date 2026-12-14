@@ -38,13 +38,15 @@ const flags = {
   ),
   format: Flag.Literals('format', ['json', 'mermaid', 'layers']).pipe(
     Flag.withAlias('f'),
-    Flag.withDescription('json, mermaid (the services) or layers (the Layer roots)'),
+    Flag.withDescription(
+      'json, mermaid (the services) or layers (the layers and what they provide)',
+    ),
     Flag.withDefault('json'),
   ),
   root: Flag.String('root').pipe(
     Flag.withAlias('r'),
     Flag.withDescription(
-      'Analyze only files under this directory; its subdirectories are the domains (default: the deepest directory holding every source file)',
+      'Analyze only files under this directory (default: the tsconfig directory)',
     ),
     Flag.optional,
   ),
@@ -54,20 +56,6 @@ const flags = {
       'Skip files matching this glob, relative to the tsconfig directory. Repeatable. Test files are always skipped.',
     ),
     Flag.atLeast(0),
-  ),
-  group: Flag.KeyValuePair('group').pipe(
-    Flag.withAlias('g'),
-    Flag.withDescription(
-      'suffix=group: files ending with the suffix get the group, e.g. .handlers.ts=http. Repeatable. The group usecase marks use-case files.',
-    ),
-    Flag.withDefault({}),
-  ),
-  kind: Flag.KeyValuePair('kind').pipe(
-    Flag.withAlias('k'),
-    Flag.withDescription(
-      'suffix=kind: service classes ending with the suffix get the kind, e.g. Gateway=adapter. Repeatable.',
-    ),
-    Flag.withDefault({}),
   ),
   watch: Flag.Boolean('watch').pipe(
     Flag.withAlias('w'),
@@ -96,7 +84,7 @@ const tsconfigFile = /tsconfig[^/\\]*\.json$/;
 
 export const command = Command.make('slayers-effect-graph', flags).pipe(
   Command.withDescription(
-    "Writes the architecture graph of an Effect project: its services, their methods, its use cases, and who requires and calls whom. Point the dashboard's EFFECT_DEBUG_SERVICE_GRAPH at the file.",
+    "Writes the architecture graph of an Effect project, read from the TypeScript checker: its services and their methods, its layers (what each provides and requires), its programs, and who calls whom. Point the dashboard's serviceGraph option (or EFFECT_DEBUG_SERVICE_GRAPH) at the file.",
   ),
   Command.withExamples([
     {
@@ -104,8 +92,8 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
       description: 'Keep effect-graph.json up to date while you work',
     },
     {
-      command: "slayers-effect-graph -r src/lib -x 'src/lib/db/migrations/**' -o effect-graph.json",
-      description: 'A src/lib/<domain>/<domain>.service.ts layout',
+      command: "slayers-effect-graph -r src -x 'src/db/migrations/**' -o effect-graph.json",
+      description: 'Only the files under src, without the migrations',
     },
   ]),
   Command.withHandler(
@@ -127,8 +115,6 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
           onSome: (root) => ({ root: path.relative(projectRoot, path.resolve(root)) }),
         }),
         exclude: input.exclude,
-        groups: input.group,
-        kinds: input.kind,
       };
 
       // The TypeScript server (`tsgo`) stays up between runs and stops with the command.
@@ -156,10 +142,10 @@ export const command = Command.make('slayers-effect-graph', flags).pipe(
         yield* fs.writeFileString(temporary, `${output}\n`);
         yield* fs.rename(temporary, out.value);
         const elapsed = (yield* Effect.clockWith((clock) => clock.currentTimeMillis)) - started;
-        const { services, methods, useCases, programs } = graph.stats;
+        const { services, methods, layers, programs } = graph.stats;
         const shown = path.relative(process.cwd(), out.value);
         yield* Console.error(
-          `${shown.startsWith('..') ? out.value : shown}: ${services} services, ${methods} methods, ${useCases} use cases, ${programs} programs (${elapsed} ms)`,
+          `${shown.startsWith('..') ? out.value : shown}: ${services} services, ${methods} methods, ${layers} layers, ${programs} programs (${elapsed} ms)`,
         );
       });
 

@@ -3,7 +3,7 @@ import * as Mount from 'effect/ui/Mount';
 import type * as View from 'effect/ui/View';
 import type * as Html from 'effect/ui/html/Html';
 import { type IconName, icon } from './icons.ts';
-import { type DashboardModel, type Derived, type Frame, Msg, nodeName } from './model.ts';
+import { type DashboardModel, type Derived, type Frame, Msg, fitKeyOf, nodeName } from './model.ts';
 import { FollowSpan, GraphSurface, GraphViewport, Splitter } from './mounts.ts';
 import { isWaitingToLoop } from './replay.ts';
 import {
@@ -14,10 +14,12 @@ import {
   edgePlayback,
   formatClock,
   formatDuration,
-  groupLabels,
+  handlersLane,
   laneDragLayout,
   logCountOf,
   markerReached,
+  maxGroupingDepth,
+  topLevelLane,
   spanBarGeometry,
   spanCompletionStatus,
   spanDepth,
@@ -544,13 +546,21 @@ const nodeCard = (h: H, model: DashboardModel, derived: Derived, frame: Frame, n
   const completion = frame.completionByNodeId.get(node.id);
   const highlighted = frame.highlightedNodeIds.has(node.id);
   const status = running ? 'running' : (completion ?? null);
-  const methods = visibleMethodsOf(node, derived.trace);
+  const methods = visibleMethodsOf(node, derived.seenSpanNames);
   const stats = derived.nodeStats.get(node.id);
+  // Revealed, not in the trace on screen: drawn faint, under the trace.
+  const dormant = !derived.traceNodeIds.has(node.id);
   return h.div
     .key(node.id)
-    .class('node', status !== null && `node-${status}`, highlighted && 'highlighted')
+    .class(
+      'node',
+      status !== null && `node-${status}`,
+      highlighted && 'highlighted',
+      dormant && 'dormant',
+    )
     .attrs({
       'data-node-id': node.id,
+      'data-dormant': dormant ? '' : undefined,
       'data-replay-status': status ?? undefined,
       'data-shaking': model.replay.shakingNodeIds.has(node.id) ? '' : undefined,
     })
@@ -627,7 +637,7 @@ const edgesLayer = (h: H, model: DashboardModel, derived: Derived) =>
         const playback = edgePlayback(edge, model.replay.playbackMs);
         return h.g
           .key(edge.id)
-          .class('edge', playback.isActive && 'active')
+          .class('edge', playback.isActive && 'active', edge.dormant && 'dormant')
           .attrs({
             'data-edge-from': edge.from,
             'data-edge-to': edge.to,
@@ -654,7 +664,7 @@ const lane = (
   group: string,
   translate: number | undefined,
 ) => {
-  const label = groupLabels[group] ?? group;
+  const label = group;
   const rows = derived.rowsByGroup.get(group) ?? [];
   const count = rows.reduce((total, row) => total + row.length, 0);
   const drag = model.laneDrag;
@@ -666,12 +676,17 @@ const lane = (
     .style({ transform: translate === undefined ? undefined : `translateX(${translate}px)` })
     .children(
       h.div.class('lane-header').children(
-        h.div
-          .class('lane-heading')
-          .children(
-            h.div.class('lane-title').children(label),
-            h.div.class('lane-count').children(`${count} node${count === 1 ? '' : 's'}`),
-          ),
+        h.div.class('lane-heading').children(
+          h.div
+            .class(
+              'lane-title',
+              group !== handlersLane && group !== topLevelLane && 'mono',
+              'truncate',
+            )
+            .attr('title', label)
+            .children(label),
+          h.div.class('lane-count').children(`${count} node${count === 1 ? '' : 's'}`),
+        ),
         h.button
           .class('btn', 'ghost', 'icon-xs', 'lane-handle')
           .attrs({
@@ -785,6 +800,128 @@ const hiddenMenu = (h: H, model: DashboardModel, derived: Derived) => {
   ];
 };
 
+const groupingMenu = (h: H, model: DashboardModel) => {
+  const { grouping } = model.replay;
+  const customized = grouping.depth !== 1 || grouping.rules.length > 0;
+  return [
+    h.button
+      .class('btn', 'outline', 'icon-sm', customized && 'customized')
+      .attrs({
+        type: 'button',
+        popovertarget: 'grouping-menu',
+        title: 'Group nodes into columns',
+        'aria-label': 'Group nodes into columns',
+      })
+      .children(icon(h, 'columns3', { size: 16 })),
+    h.div
+      .class('popover', 'grouping-menu')
+      .attrs({ id: 'grouping-menu', role: 'dialog', 'aria-label': 'Columns' })
+      .popover('auto', model.groupingMenuOpen)
+      .on('toggle', ({ open }) =>
+        open === model.groupingMenuOpen ? undefined : Msg.ToggledGroupingMenu({ open }),
+      )
+      .children(
+        h.div.class('popover-title').children('Columns'),
+        h.p
+          .class('grouping-help')
+          .children(
+            'Each span name is a dot path: ',
+            h.code.children('Orders.repo.find'),
+            ' is the method ',
+            h.code.children('find'),
+            ' of ',
+            h.code.children('Orders.repo'),
+            '. HTTP handlers get their own column.',
+          ),
+        h.div
+          .class('grouping-depth')
+          .attrs({ role: 'radiogroup', 'aria-label': 'Path depth' })
+          .children(
+            h.span.class('grouping-label').children('Path depth'),
+            Array.from({ length: maxGroupingDepth }, (_, index) => index + 1).map((depth) =>
+              h.button
+                .key(`depth:${depth}`)
+                .class('btn', grouping.depth === depth ? 'secondary' : 'ghost', 'sm')
+                .attrs({
+                  type: 'button',
+                  role: 'radio',
+                  'aria-checked': grouping.depth === depth ? 'true' : 'false',
+                  'aria-label': `Path depth ${depth}`,
+                  'data-grouping-depth': String(depth),
+                })
+                .on('click', Msg.ChangedGroupingDepth({ depth }))
+                .children(String(depth)),
+            ),
+          ),
+        h.div.class('grouping-label').children('Custom columns, first match wins'),
+        grouping.rules.length === 0 &&
+          h.p
+            .class('grouping-help')
+            .children(
+              'Gather spans from anywhere in one column with a pattern, like ',
+              h.code.children('*Repository.*'),
+              '.',
+            ),
+        grouping.rules.map((rule, index) =>
+          h.div
+            .key(`rule:${index}`)
+            .class('grouping-rule')
+            .attr('data-group-rule', String(index))
+            .children(
+              h.input
+                .class('input', 'mono')
+                .attrs({
+                  type: 'text',
+                  placeholder: 'Column',
+                  'aria-label': `Column name of rule ${index + 1}`,
+                  spellcheck: 'false',
+                  autocomplete: 'off',
+                  'data-group-rule-lane': String(index),
+                })
+                .value(rule.lane)
+                .on('input', ({ value }) =>
+                  Msg.ChangedGroupRule({ index, lane: value, pattern: null }),
+                ),
+              h.input
+                .class('input', 'mono')
+                .attrs({
+                  type: 'text',
+                  placeholder: '*Repository.*',
+                  'aria-label': `Span name pattern of rule ${index + 1}`,
+                  spellcheck: 'false',
+                  autocomplete: 'off',
+                  'data-group-rule-pattern': String(index),
+                })
+                .value(rule.pattern)
+                .on('input', ({ value }) =>
+                  Msg.ChangedGroupRule({ index, lane: null, pattern: value }),
+                ),
+              iconButton(h, {
+                name: 'x',
+                label: `Remove rule ${index + 1}`,
+                variant: 'ghost',
+                size: 'icon-xs',
+                message: Msg.ClickedRemoveGroupRule({ index }),
+              }),
+            ),
+        ),
+        h.div.class('hidden-actions').children(
+          h.button
+            .class('btn', 'outline', 'sm')
+            .attrs({ type: 'button', 'data-add-group-rule': '' })
+            .on('click', Msg.ClickedAddGroupRule())
+            .children(icon(h, 'plus', { size: 14 }), 'Add column'),
+          customized &&
+            h.button
+              .class('btn', 'ghost', 'sm')
+              .attr('type', 'button')
+              .on('click', Msg.ClickedResetGrouping())
+              .children('Reset'),
+        ),
+      ),
+  ];
+};
+
 export const graphPanel = (h: H, model: DashboardModel, derived: Derived, frame: Frame) => {
   const { replay, measured, laneDrag } = model;
   const drag =
@@ -796,9 +933,18 @@ export const graphPanel = (h: H, model: DashboardModel, derived: Derived, frame:
           measured.lanes,
           measured.scale,
         );
-  const fitKey = derived.trace?.traceId ?? 'trace';
+  const fitKey = fitKeyOf(model);
   return h.section.class('panel', 'graph-panel').children(
     h.div.class('zoom-toolbar').children(
+      iconButton(h, {
+        name: replay.revealAll ? 'eye' : 'eyeOff',
+        label: replay.revealAll
+          ? 'Show only the nodes of this trace'
+          : 'Reveal every node discovered so far',
+        pressed: replay.revealAll,
+        message: Msg.ClickedRevealAll(),
+      }),
+      groupingMenu(h, model),
       hiddenMenu(h, model, derived),
       iconButton(h, { name: 'maximize', label: 'Fit graph to view', message: Msg.ClickedFit() }),
       iconButton(h, {
@@ -828,14 +974,16 @@ export const graphPanel = (h: H, model: DashboardModel, derived: Derived, frame:
         ),
       )
       .children(
-        derived.trace !== null &&
+        (derived.trace !== null || replay.revealAll) &&
           derived.filteredNodes.length === 0 &&
           h.p
             .class('graph-hint')
             .children(
-              replay.query.trim() === ''
-                ? 'Every node of this trace is hidden.'
-                : `No node of this trace matches “${replay.query.trim()}”.`,
+              replay.query.trim() !== ''
+                ? `No node ${replay.revealAll ? 'discovered so far' : 'of this trace'} matches “${replay.query.trim()}”.`
+                : replay.hiddenNodeIds.size === 0
+                  ? 'No node discovered yet.'
+                  : 'Every node is hidden.',
             ),
         h.div.class('graph-pad').children(
           h.div

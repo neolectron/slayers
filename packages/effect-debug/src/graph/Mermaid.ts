@@ -3,38 +3,38 @@ import type { ArchitectureGraph } from './ArchitectureGraph.ts';
 const id = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, '_');
 const text = (value: string) => value.replace(/"/g, '#quot;').replace(/[<>]/g, '');
 
-/** A class diagram: services with their methods, and which service uses which. */
+/** A class diagram: services with their methods, and which service requires which. */
 export const services = (graph: ArchitectureGraph): string => {
   const lines = ['classDiagram', '  direction TB'];
+  const known = new Set(graph.services.map((service) => service.key));
   for (const service of graph.services) {
-    lines.push(`  class ${id(service.name)} {`, '    <<Service>>');
+    lines.push(`  class ${id(service.key)}["${text(service.name)}"] {`, '    <<Service>>');
     for (const method of service.methods) lines.push(`    +${text(method.name)}()`);
     lines.push('  }');
   }
-  const relations = new Set<string>();
-  for (const edge of graph.edges) {
-    const relation = `${edge.sourceService}:${edge.targetService}`;
-    if (relations.has(relation)) continue;
-    relations.add(relation);
-    lines.push(`  ${id(edge.sourceService)} ..> ${id(edge.targetService)} : uses`);
+  for (const service of graph.services) {
+    for (const required of service.requires) {
+      if (known.has(required)) lines.push(`  ${id(service.key)} ..> ${id(required)} : requires`);
+    }
   }
   return lines.join('\n');
 };
 
-/** A flowchart: layer roots, the services they provide, and what each service requires. */
+/** A flowchart: each layer, the layers it is built from, and the services it provides. */
 export const layers = (graph: ArchitectureGraph): string => {
   const lines = ['flowchart TB'];
-  for (const root of graph.layerRoots) {
-    lines.push(`  ${id(`layer_${root.id}`)}{{"${text(root.name)}"}}`);
-    for (const service of root.services) {
-      lines.push(`  ${id(`layer_${root.id}`)} --> ${id(service)}`);
-    }
-  }
   for (const service of graph.services) {
-    lines.push(`  ${id(service.name)}["${text(service.name)}"]`);
+    lines.push(`  ${id(`service_${service.key}`)}["${text(service.name)}"]`);
   }
-  for (const edge of graph.edges) {
-    if (edge.kind === 'requires') lines.push(`  ${id(edge.from)} -. requires .-> ${id(edge.to)}`);
+  for (const layer of graph.layers) {
+    const node = id(`layer_${layer.id}`);
+    lines.push(`  ${node}{{"${text(layer.id)}"}}`);
+    for (const used of layer.uses) lines.push(`  ${node} --> ${id(`layer_${used}`)}`);
+    for (const key of layer.provides) {
+      if (graph.services.some((service) => service.key === key)) {
+        lines.push(`  ${node} -. provides .-> ${id(`service_${key}`)}`);
+      }
+    }
   }
   return lines.join('\n');
 };

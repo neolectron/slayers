@@ -8,7 +8,7 @@ import {
   type LiveTelemetryEvent,
   type LiveTelemetryLog,
   type LiveTelemetryLogRecord,
-  type LiveTelemetrySnapshot,
+  type StoredSnapshot,
   type LiveTelemetryTrace,
   type SpanFailure,
   TelemetryStoreError,
@@ -75,7 +75,7 @@ export type TelemetryEntry =
     }
   | {
       /**
-       * The dashboard's own requests, or a trace the tail sampling dropped: forget everything
+       * A trace the tail sampling dropped: forget everything
        * recorded for this trace.
        */
       readonly _tag: 'TraceDiscarded';
@@ -93,7 +93,7 @@ export class TelemetryStore extends Context.Service<
      */
     readonly record: (entry: TelemetryEntry) => void;
     /** What the dashboard and the MCP server read. */
-    readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, TelemetryStoreError>;
+    readonly snapshot: Effect.Effect<StoredSnapshot, TelemetryStoreError>;
     /**
      * Whether what it keeps survives a restart of the program. The MCP server warns the agent when
      * it does not: everything recorded before a restart (a `--watch` reload) is gone.
@@ -394,7 +394,7 @@ export const makeAggregator = (retention: Retention) => {
     }
   };
 
-  const snapshot = (now: number): LiveTelemetrySnapshot => {
+  const snapshot = (now: number): StoredSnapshot => {
     prune(now);
     return {
       generatedAt: new Date(now).toISOString(),
@@ -430,7 +430,7 @@ export const snapshotOf = (
   entries: Iterable<TelemetryEntry>,
   retention: Partial<Retention> = {},
   now: number = Date.now(),
-): LiveTelemetrySnapshot => {
+): StoredSnapshot => {
   const aggregator = makeAggregator({ ...unbounded, ...retention });
   for (const entry of entries) aggregator.apply(entry);
   return aggregator.snapshot(now);
@@ -483,7 +483,7 @@ export interface BatchedOptions<WriteError, ReadError, R> {
   /** Saves entries, in the order they were recorded. */
   readonly write: (entries: ReadonlyArray<TelemetryEntry>) => Effect.Effect<void, WriteError, R>;
   /** Reads what the dashboard shows, typically `snapshotOf` the entries you read back. */
-  readonly snapshot: Effect.Effect<LiveTelemetrySnapshot, ReadError, R>;
+  readonly snapshot: Effect.Effect<StoredSnapshot, ReadError, R>;
   /** Whether `write` keeps the entries across restarts (a database, a file). Default `true`. */
   readonly persistent?: boolean;
   /** Entries waiting to be written at most; past it, new ones are dropped. Default 10 000. */
@@ -496,7 +496,7 @@ export interface BatchedOptions<WriteError, ReadError, R> {
  * A store that writes somewhere slow (a database, a file, a remote service) without slowing your
  * requests: `record` only queues the entry, and a background fiber writes the queue every
  * `interval`, and once more when the layer closes. A full queue drops new entries; a failed write
- * is logged and its entries are lost. A discarded trace (the dashboard's own, or one the tail
+ * is logged and its entries are lost. A discarded trace (one the tail
  * sampling dropped) is removed from the queue; it is written only if part of it was written already.
  */
 export const batched = <WriteError, ReadError, R>(

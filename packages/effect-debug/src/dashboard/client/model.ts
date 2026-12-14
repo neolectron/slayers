@@ -9,15 +9,23 @@ import { type ReplayState, isPlaying } from './replay.ts';
 import {
   type ArchitectureGraph,
   type ArchitectureSearchOption,
+  type LayerBuild,
+  type StaticGraph,
   type Box,
   type DrawnEdge,
   type GraphEdge,
-  type LaneNode,
+  type GraphNode,
+  type Grouping,
+  type RuntimeCall,
   type RuntimeOperation,
   type TelemetrySnapshot,
   type TelemetryTrace,
+  assignLanes,
   buildArchitectureNodes,
   buildArchitectureSearchOptions,
+  buildDiscoveredNodeIds,
+  buildDormantEdges,
+  buildGraph,
   buildHighlightedNodeIds,
   buildHighlightedSpanIds,
   buildHoveredLinkedSpanIds,
@@ -29,8 +37,8 @@ import {
   buildReplayEdges,
   buildReplayTimelineMarkers,
   buildRunningNodeIds,
-  buildRuntimeGraph,
   buildSearchOptions,
+  buildServerSpanNames,
   buildTraceNodeIdBySpanId,
   buildTraceNodeIds,
   buildTraceNodeRowsByGroup,
@@ -75,6 +83,10 @@ export interface DashboardModel {
   readonly completedTraces: ReadonlyArray<TelemetryTrace>;
   readonly activeTraces: ReadonlyArray<TelemetryTrace>;
   readonly operations: ReadonlyArray<RuntimeOperation>;
+  /** Every call seen between two operations since the server started. */
+  readonly calls: ReadonlyArray<RuntimeCall>;
+  /** The layers built under `ServiceMap.observe`. */
+  readonly layers: ReadonlyArray<LayerBuild>;
   /** `undefined` until the server answered; `graph: null` when it has no static graph. */
   readonly serviceGraph: ServiceGraph | undefined;
   readonly serviceGraphError: string | null;
@@ -87,6 +99,7 @@ export interface DashboardModel {
   readonly laneDrag: LaneDrag | null;
   readonly nodeMenu: NodeMenu | null;
   readonly hiddenMenuOpen: boolean;
+  readonly groupingMenuOpen: boolean;
   /** Changes to `<nodeId>#<n>` to scroll a restored node into view. */
   readonly reveal: string;
   /** Changes to ask the graph to fit; empty while nothing should fit. */
@@ -143,6 +156,17 @@ export const Msg = UiSchema.TaggedEnum({
   ToggledHiddenMenu: { open: Schema.Boolean },
   ClickedShowAll: {},
   ClickedResetLanes: {},
+  ClickedRevealAll: {},
+  ToggledGroupingMenu: { open: Schema.Boolean },
+  ChangedGroupingDepth: { depth: Schema.Finite },
+  ClickedAddGroupRule: {},
+  ChangedGroupRule: {
+    index: Schema.Finite,
+    lane: Schema.NullOr(Schema.String),
+    pattern: Schema.NullOr(Schema.String),
+  },
+  ClickedRemoveGroupRule: { index: Schema.Finite },
+  ClickedResetGrouping: {},
   GrabbedLane: { group: Schema.String, x: Schema.NullOr(Schema.Finite) },
   MovedLane: { x: Schema.Finite },
   SteppedLane: { by: Schema.Finite },
@@ -177,12 +201,32 @@ const memo = <A extends ReadonlyArray<unknown>, R>(f: (...args: A) => R) => {
   };
 };
 
-/** Rebuilt only when a new operation appears, not each time a count changes. */
-let runtimeGraph: { readonly key: string; readonly graph: ArchitectureGraph } | undefined;
-const runtimeGraphOf = (operations: ReadonlyArray<RuntimeOperation>) => {
+/**
+ * Rebuilt only when the static graph, the set of operations or the layers built change, not when
+ * a count does.
+ */
+let currentGraph:
+  | {
+      readonly key: string;
+      readonly staticGraph: StaticGraph | null;
+      readonly layers: ReadonlyArray<LayerBuild>;
+      readonly graph: ArchitectureGraph;
+    }
+  | undefined;
+const graphOf = (
+  staticGraph: StaticGraph | null,
+  operations: ReadonlyArray<RuntimeOperation>,
+  layers: ReadonlyArray<LayerBuild>,
+) => {
   const key = operations.map((operation) => `${operation.kind} ${operation.name}`).join('\n');
-  if (runtimeGraph?.key !== key) runtimeGraph = { key, graph: buildRuntimeGraph(operations) };
-  return runtimeGraph.graph;
+  if (
+    currentGraph?.key !== key ||
+    currentGraph.staticGraph !== staticGraph ||
+    currentGraph.layers !== layers
+  ) {
+    currentGraph = { key, staticGraph, layers, graph: buildGraph(staticGraph, operations, layers) };
+  }
+  return currentGraph.graph;
 };
 
 const graphStage = memo((graph: ArchitectureGraph) => {
@@ -198,41 +242,71 @@ const graphStage = memo((graph: ArchitectureGraph) => {
 });
 
 const traceStage = memo((trace: TelemetryTrace | null, stage: ReturnType<typeof graphStage>) => {
-  const nodeOf = buildTraceNodeIdBySpanId(
-    trace,
-    stage.graph,
-    stage.programBySpanName,
-    stage.nodeIdByProgramId,
-  );
+  const nodeOf = buildTraceNodeIdBySpanId(trace, stage.programBySpanName, stage.nodeIdByProgramId);
   const spansById = buildTraceSpansById(trace);
-  const laneNodes = buildLaneNodes(stage.architectureNodes, trace, nodeOf);
+  const graphNodes = buildLaneNodes(stage.architectureNodes, trace, nodeOf);
   return {
     nodeOf,
     spansById,
-    laneNodes,
+    graphNodes,
     traceNodeIds: buildTraceNodeIds(nodeOf),
     edges: buildReplayEdges(trace, nodeOf, spansById),
     markers: buildReplayTimelineMarkers(trace),
-    searchOptions: buildSearchOptions(stage.architectureSearchOptions, laneNodes),
+    searchOptions: buildSearchOptions(stage.architectureSearchOptions, graphNodes),
   };
 });
+
+/** What the eye reveals: the nodes and calls seen since the server started. */
+const discoveryStage = memo(
+  (
+    stage: ReturnType<typeof traceStage>,
+    graph: ArchitectureGraph,
+    trace: TelemetryTrace | null,
+    operations: ReadonlyArray<RuntimeOperation>,
+    calls: ReadonlyArray<RuntimeCall>,
+    revealAll: boolean,
+  ) => {
+    const traceSpanNames = new Set(trace?.spans.map((span) => span.name) ?? []);
+    if (!revealAll) {
+      return {
+        shownNodeIds: stage.traceNodeIds,
+        seenSpanNames: traceSpanNames,
+        edges: stage.edges,
+      };
+    }
+    const discovered = buildDiscoveredNodeIds(stage.graphNodes, operations, graph.builtNodeIds);
+    return {
+      shownNodeIds: new Set([...stage.traceNodeIds, ...discovered]),
+      seenSpanNames: new Set([...traceSpanNames, ...operations.map((operation) => operation.name)]),
+      edges: [
+        ...stage.edges,
+        ...buildDormantEdges(stage.graphNodes, calls, stage.edges, graph.edges),
+      ],
+    };
+  },
+);
+
+const laneStage = memo(
+  (
+    graphNodes: ReadonlyArray<GraphNode>,
+    grouping: Grouping,
+    operations: ReadonlyArray<RuntimeOperation>,
+    trace: TelemetryTrace | null,
+  ) => assignLanes(graphNodes, grouping, buildServerSpanNames(operations, trace)),
+);
 
 const filterStage = memo(
   (
     trace: TelemetryTrace | null,
     stage: ReturnType<typeof traceStage>,
+    laneNodes: ReturnType<typeof laneStage>,
+    shownNodeIds: ReadonlySet<string>,
     hiddenNodeIds: ReadonlySet<string>,
     query: string,
     laneOrder: ReadonlyArray<string>,
     hasCustomLaneOrder: boolean,
   ) => {
-    const filteredNodes = filterNodes(
-      trace,
-      stage.laneNodes,
-      hiddenNodeIds,
-      stage.traceNodeIds,
-      query,
-    );
+    const filteredNodes = filterNodes(laneNodes, hiddenNodeIds, shownNodeIds, query);
     const visibleLaneOrder = computeVisibleLaneOrder(
       trace,
       filteredNodes,
@@ -278,16 +352,31 @@ export const previewTraceOf = (model: DashboardModel): TelemetryTrace | null => 
   );
 };
 
+/** The graph fits once per trace and per reveal: revealing changes the whole layout. */
+export const fitKeyOf = (model: DashboardModel) =>
+  `${previewTraceOf(model)?.traceId ?? 'trace'}${model.replay.revealAll ? ':all' : ''}`;
+
 export const derive = (model: DashboardModel) => {
   const staticGraph = model.serviceGraph?.graph ?? null;
-  const graph = staticGraph ?? runtimeGraphOf(model.operations);
+  const graph = graphOf(staticGraph, model.operations, model.layers);
   const trace = previewTraceOf(model);
   const graphData = graphStage(graph);
   const traceData = traceStage(trace, graphData);
   const { replay } = model;
+  const discovery = discoveryStage(
+    traceData,
+    graph,
+    trace,
+    model.operations,
+    model.calls,
+    replay.revealAll,
+  );
+  const laneNodes = laneStage(traceData.graphNodes, replay.grouping, model.operations, trace);
   const filtered = filterStage(
     trace,
     traceData,
+    laneNodes,
+    discovery.shownNodeIds,
     replay.hiddenNodeIds,
     replay.query,
     replay.laneOrder,
@@ -297,10 +386,12 @@ export const derive = (model: DashboardModel) => {
     graphSource: staticGraph === null ? ('runtime' as const) : ('static' as const),
     trace,
     ...traceData,
+    laneNodes,
+    seenSpanNames: discovery.seenSpanNames,
     ...filtered,
-    nodeStats: nodeStatsOf(traceData.laneNodes, model.operations),
+    nodeStats: nodeStatsOf(traceData.graphNodes, model.operations),
     capturedLogCount: capturedLogs(model.completedTraces),
-    drawnEdges: drawEdges(traceData.edges, model.measured),
+    drawnEdges: drawEdges(discovery.edges, model.measured),
   };
 };
 
@@ -339,4 +430,4 @@ export const searchOptionsOf = (derived: Derived): ReadonlyArray<ArchitectureSea
   derived.searchOptions;
 
 export const nodeName = (derived: Derived, nodeId: string): string =>
-  derived.laneNodes.find((node: LaneNode) => node.id === nodeId)?.name ?? nodeId;
+  derived.laneNodes.find((node) => node.id === nodeId)?.name ?? nodeId;

@@ -7,7 +7,8 @@ import { NodeHttpServer } from '@effect/platform-node';
 import { ConfigProvider, Data, Effect, Layer, ManagedRuntime, Metric } from 'effect';
 import { HttpRouter, HttpServer, HttpServerResponse } from 'effect/http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { LiveTelemetryHttpLayer, LiveTelemetryLayer } from '../LiveTelemetry.ts';
+import * as Dashboard from '../Dashboard.ts';
+import * as Mcp from '../Mcp.ts';
 
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly id: string }> {}
 class RefundRefused extends Data.TaggedError('RefundRefused')<{}> {}
@@ -44,22 +45,24 @@ const Routes = Layer.mergeAll(
       return HttpServerResponse.text('ok');
     }).pipe(Effect.withSpan('Orders.list')),
   ),
-  LiveTelemetryHttpLayer,
 );
 
 const startServer = async () => {
   const runtime = ManagedRuntime.make(
     HttpRouter.serve(Routes, { disableLogger: true }).pipe(
-      Layer.provideMerge(LiveTelemetryLayer),
+      Layer.provideMerge(Mcp.layer.pipe(Layer.provideMerge(Dashboard.layer))),
       Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
-      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ EFFECT_DEBUG_PORT: '0' }))),
     ),
   );
-  const address = await runtime.runPromise(
-    Effect.map(Effect.service(HttpServer.HttpServer), (server) => server.address),
+  const { address, debug } = await runtime.runPromise(
+    Effect.all({
+      address: Effect.map(Effect.service(HttpServer.HttpServer), (server) => server.address),
+      debug: Effect.map(Effect.service(Dashboard.Server), (server) => server.url),
+    }),
   );
   if (!('port' in address)) throw new Error('Expected an internet address');
-  return { url: `http://127.0.0.1:${address.port}`, runtime };
+  return { url: `http://127.0.0.1:${address.port}`, debug, runtime };
 };
 
 let server: Awaited<ReturnType<typeof startServer>>;
@@ -68,7 +71,8 @@ beforeAll(async () => {
 });
 afterAll(() => server.runtime.dispose());
 
-const mcpUrl = () => `${server.url}/_debug/telemetry/mcp`;
+/** On the debug server, a port of its own. */
+const mcpUrl = () => `${server.debug}/mcp`;
 
 /** The JSON-RPC messages of a response, whether it answered in JSON or in SSE. */
 const messages = async (response: Response) => {
@@ -249,9 +253,7 @@ describe('the MCP server', () => {
 
   it('keeps its own requests out of the telemetry it answers about', async () => {
     const { callTool } = await connect();
-    expect(await callTool('search_traces', { span_name: '/_debug/telemetry' })).toBe(
-      'No traces match.',
-    );
+    expect(await callTool('search_traces', { span_name: '/mcp' })).toBe('No traces match.');
   });
 });
 

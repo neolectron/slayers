@@ -113,17 +113,38 @@ describe('the replay machine (ported from the XState tests)', () => {
       type: 'REORDER_LANES',
       activeId: 'repository',
       overId: 'adapter',
-      visibleLaneOrder: ['usecase', 'service', 'repository', 'adapter'],
+      visibleLaneOrder: ['Handlers', 'Orders', 'repository', 'adapter'],
     });
     const { laneOrder } = machine.state;
-    expect(laneOrder.indexOf('repository')).toBeGreaterThan(laneOrder.indexOf('adapter'));
-    expect(laneOrder.slice(0, 4)).toEqual(['usecase', 'service', 'adapter', 'repository']);
+    expect(laneOrder).toEqual(['Handlers', 'Orders', 'adapter', 'repository']);
     expect(machine.state.hasCustomLaneOrder).toBe(true);
     expect(machine.effects).toEqual([{ _tag: 'PersistLaneOrder', laneOrder }]);
 
     machine.send({ type: 'RESET_LANE_ORDER' });
     expect(machine.state.hasCustomLaneOrder).toBe(false);
+    expect(machine.state.laneOrder).toEqual([]);
     expect(machine.effects.at(-1)).toEqual({ _tag: 'PersistLaneOrder', laneOrder: null });
+  });
+
+  it('reveals every discovered node and back, and remembers it', () => {
+    const machine = actor();
+    expect(machine.state.revealAll).toBe(false);
+    machine.send({ type: 'TOGGLE_REVEAL_ALL' });
+    expect(machine.state.revealAll).toBe(true);
+    expect(machine.effects).toEqual([{ _tag: 'PersistRevealAll', revealAll: true }]);
+    machine.send({ type: 'TOGGLE_REVEAL_ALL' });
+    expect(machine.state.revealAll).toBe(false);
+    expect(machine.effects.at(-1)).toEqual({ _tag: 'PersistRevealAll', revealAll: false });
+  });
+
+  it('changes the grouping, and forgets it once back to the default', () => {
+    const machine = actor();
+    const grouping = { depth: 2, rules: [{ lane: 'DB', pattern: 'kysely.*' }] };
+    machine.send({ type: 'SET_GROUPING', grouping });
+    expect(machine.state.grouping).toBe(grouping);
+    expect(machine.effects).toEqual([{ _tag: 'PersistGrouping', grouping }]);
+    machine.send({ type: 'SET_GROUPING', grouping: { depth: 1, rules: [] } });
+    expect(machine.effects.at(-1)).toEqual({ _tag: 'PersistGrouping', grouping: null });
   });
 
   it('toggles auto-replay and cancels the next loop without interrupting playback', () => {

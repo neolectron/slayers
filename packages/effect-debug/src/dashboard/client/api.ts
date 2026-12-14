@@ -4,7 +4,7 @@ import * as Data from 'effect/Data';
 import * as Effect from 'effect/Effect';
 import * as Layer from 'effect/Layer';
 import * as Schema from 'effect/Schema';
-import type { ArchitectureGraph, TelemetrySnapshot } from './telemetry.ts';
+import type { StaticGraph, TelemetrySnapshot } from './telemetry.ts';
 
 const Status = Schema.Literals(['success', 'failure']);
 
@@ -30,8 +30,6 @@ const Span = Schema.Struct({
   ),
   durationMs: Schema.optionalKey(Schema.Finite),
   status: Schema.optionalKey(Status),
-  programId: Schema.optionalKey(Schema.String),
-  group: Schema.optionalKey(Schema.String),
   startedAt: Schema.Finite,
   endedAt: Schema.optionalKey(Schema.Finite),
   logs: Schema.optionalKey(Schema.Array(Log)),
@@ -64,36 +62,45 @@ const Snapshot = Schema.Struct({
   calls: Schema.Array(
     Schema.Struct({ from: Schema.String, to: Schema.String, calls: Schema.Finite }),
   ),
-});
-
-const Method = Schema.Struct({ id: Schema.String, name: Schema.String, spanName: Schema.String });
-
-const Graph = Schema.Struct({
-  services: Schema.Array(
+  layers: Schema.Array(
     Schema.Struct({
-      id: Schema.String,
-      name: Schema.String,
-      kind: Schema.String,
-      domain: Schema.String,
-      methods: Schema.Array(Method),
+      id: Schema.Finite,
+      parent: Schema.NullOr(Schema.Finite),
+      provides: Schema.Array(Schema.String),
+      requires: Schema.Array(Schema.String),
+      context: Schema.Array(Schema.String),
+      startedAt: Schema.Finite,
+      durationMs: Schema.NullOr(Schema.Finite),
+      status: Schema.Literals(['running', 'success', 'failure']),
     }),
   ),
-  useCases: Schema.Array(
+});
+
+/** Version 2 of the `slayers-effect-graph` file: the fields the dashboard reads. */
+const Graph = Schema.Struct({
+  version: Schema.Literal(2),
+  services: Schema.Array(
     Schema.Struct({
-      id: Schema.String,
+      key: Schema.String,
       name: Schema.String,
-      spanName: Schema.String,
-      domain: Schema.String,
+      requires: Schema.Array(Schema.String),
+      methods: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          name: Schema.String,
+          spanName: Schema.NullOr(Schema.String),
+          calls: Schema.Array(Schema.String),
+        }),
+      ),
     }),
   ),
   programs: Schema.Array(
     Schema.Struct({
       id: Schema.String,
       name: Schema.String,
-      spanName: Schema.String,
-      domain: Schema.String,
-      group: Schema.String,
-      owner: Schema.NullOr(Schema.String),
+      spanName: Schema.NullOr(Schema.String),
+      file: Schema.String,
+      calls: Schema.Array(Schema.String),
     }),
   ),
 });
@@ -113,7 +120,7 @@ const invalid = (what: string) => () => new ApiError({ reason: `Unexpected ${wha
 /** The static graph as the server sent it: its text tells a changed file from an unchanged one. */
 export interface ServiceGraph {
   readonly text: string;
-  readonly graph: ArchitectureGraph | null;
+  readonly graph: StaticGraph | null;
 }
 
 export class TelemetryApi extends Context.Service<

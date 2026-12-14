@@ -1,92 +1,63 @@
+/**
+ * The architecture graph, read from the TypeScript checker rather than from source text: a layer
+ * is whatever is typed `Layer<ROut, E, RIn>`, a service whatever class carries a literal `key` and
+ * a `Service` shape, and a call whatever reference resolves to a method or a program. No naming
+ * convention is assumed. Only the span names come from syntax: the literal given to `Effect.fn` or
+ * `Effect.withSpan`, when the checker resolves the call to effect's own function.
+ */
 import path from 'node:path';
 import {
-  isArrowFunction,
-  isBlock,
   isCallExpression,
   isClassDeclaration,
   isExportDeclaration,
-  isFunctionExpression,
   isIdentifier,
   isMethodDeclaration,
-  isMethodSignatureDeclaration,
   isNamedExports,
   isNoSubstitutionTemplateLiteral,
   isObjectLiteralExpression,
-  isParenthesizedExpression,
   isPropertyAccessExpression,
   isPropertyAssignment,
-  isPropertySignatureDeclaration,
-  isReturnStatement,
+  isPropertyDeclaration,
   isShorthandPropertyAssignment,
   isStringLiteral,
-  isTypeLiteralNode,
   isVariableDeclaration,
   isVariableStatement,
   SyntaxKind,
-  type ArrowFunction,
-  type CallExpression,
-  type FunctionExpression,
-  type MethodDeclaration,
   type Node,
-  type ObjectLiteralExpression,
   type SourceFile,
-  type VariableDeclaration,
 } from 'typescript/unstable/ast';
+import {
+  type Checker,
+  type NodeHandle,
+  type Symbol as TsSymbol,
+  type Type,
+  isTypeReference,
+  SymbolFlags,
+  TypeFlags,
+} from 'typescript/unstable/sync';
 import type {
-  ArchitectureEdge,
   ArchitectureGraph,
-  ArchitectureLayerRoot,
+  ArchitectureLayer,
   ArchitectureMethod,
   ArchitectureProgram,
   ArchitectureService,
-  ArchitectureUseCase,
   SourceLocation,
 } from './ArchitectureGraph.ts';
 
-/** How files and services are classified. Both map a name suffix to a group. */
-export interface Conventions {
-  /**
-   * File name suffix → program group. Exported `Effect.fn`s in files whose group is `usecase`
-   * become use cases; other named spans take the group of their file, or `other`.
-   */
-  readonly groups: Readonly<Record<string, string>>;
-  /** Service class name suffix → service kind. Services matching none are `context`. */
-  readonly kinds: Readonly<Record<string, string>>;
-}
-
-export const defaultConventions: Conventions = {
-  groups: {
-    '.usecases.ts': 'usecase',
-    '.service.ts': 'service',
-    '.repo.ts': 'repository',
-    '.repository.ts': 'repository',
-    '.adapter.ts': 'adapter',
-    '.authorization.ts': 'authorization',
-    '.http.ts': 'http',
-    '.layer.ts': 'infrastructure',
-  },
-  kinds: {
-    Repository: 'repository',
-    Adapter: 'adapter',
-    Service: 'service',
-  },
-};
-
 export interface AnalyzeInput {
+  readonly checker: Checker;
   readonly sourceFiles: ReadonlyArray<SourceFile>;
   /** Directory `file` paths are relative to. */
   readonly projectRoot: string;
-  /** Directory whose first-level subdirectories are the domains. */
-  readonly sourceRoot: string;
-  readonly conventions: Conventions;
 }
 
-type FunctionNode = ArrowFunction | FunctionExpression | MethodDeclaration;
-
-interface MutableService extends Omit<ArchitectureService, 'methods' | 'dependencies'> {
-  methods: Array<ArchitectureMethod>;
-  dependencies: Array<string>;
-}
+/** Types computed from a generic (`R`, `Exclude<R, …>`) name no service. */
+const genericFlags =
+  TypeFlags.TypeParameter |
+  TypeFlags.Conditional |
+  TypeFlags.Substitution |
+  TypeFlags.Index |
+  TypeFlags.IndexedAccess;
 
 const descendants = (node: Node): Array<Node> => {
   const result: Array<Node> = [];
@@ -99,28 +70,8 @@ const descendants = (node: Node): Array<Node> => {
   return result;
 };
 
-const descendantsWhere = <T extends Node>(node: Node, guard: (node: Node) => node is T) =>
-  descendants(node).filter(guard);
-
-const isFunctionNode = (node: Node): node is FunctionNode =>
-  isArrowFunction(node) || isFunctionExpression(node) || isMethodDeclaration(node);
-
-const literalText = (node: Node | undefined): string | null =>
-  node && (isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) ? node.text : null;
-
-const sortedByLength = (names: Iterable<string>) =>
-  [...names].toSorted((left, right) => right.length - left.length);
-
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const byName = <T extends { readonly name: string }>(left: T, right: T) =>
-  left.name.localeCompare(right.name);
-
-const bySpanName = <T extends { readonly spanName: string }>(left: T, right: T) =>
-  left.spanName.localeCompare(right.spanName);
-
 /** Names a file exports with `export { name }`. */
-const exportedNames = (sourceFile: SourceFile) =>
+const exportListOf = (sourceFile: SourceFile) =>
   new Set(
     sourceFile.statements.flatMap((statement) =>
       isExportDeclaration(statement) &&
@@ -134,132 +85,39 @@ const exportedNames = (sourceFile: SourceFile) =>
     ),
   );
 
-const isExported = (declaration: VariableDeclaration, names: ReadonlySet<string>) => {
-  const statement = declaration.parent?.parent;
-  return (
-    (statement !== undefined &&
-      isVariableStatement(statement) &&
-      (statement.modifiers?.some((modifier) => modifier.kind === SyntaxKind.ExportKeyword) ??
-        false)) ||
-    names.has(declaration.name.getText())
-  );
-};
+const handleKey = (handle: NodeHandle) => `${handle.path}#${handle.index}`;
 
-const topLevelVariables = (sourceFile: SourceFile) =>
-  sourceFile.statements.flatMap((statement) =>
-    isVariableStatement(statement) ? [...statement.declarationList.declarations] : [],
-  );
+const isFromEffect = (symbol: TsSymbol | undefined) =>
+  symbol?.declarations.some((declaration) =>
+    declaration.path.replaceAll('\\', '/').includes('/node_modules/effect/'),
+  ) ?? false;
 
-const variableNamed = (scope: Node, name: string) =>
-  descendantsWhere(scope, isVariableDeclaration).find(
-    (declaration) => declaration.name.getText() === name,
+const literalText = (node: Node | undefined): string | null =>
+  node && (isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node)) ? node.text : null;
+
+const unique = <A>(values: Iterable<A>) => [...new Set(values)];
+
+const membersOf = (type: Type) =>
+  (type.isUnionType() ? type.getTypes() : [type]).filter(
+    (member) => !(member.flags & TypeFlags.Never),
   );
 
-const resolveObjectLiteral = (
-  expression: Node | undefined,
-  scope: Node,
-): ObjectLiteralExpression | null => {
-  if (!expression) return null;
-  if (isObjectLiteralExpression(expression)) return expression;
-  if (isParenthesizedExpression(expression)) {
-    return resolveObjectLiteral(expression.expression, scope);
-  }
-  if (isCallExpression(expression)) {
-    for (const argument of expression.arguments) {
-      const object = resolveObjectLiteral(argument, scope);
-      if (object) return object;
-    }
-  }
-  if (isIdentifier(expression)) {
-    return resolveObjectLiteral(variableNamed(scope, expression.text)?.initializer, scope);
-  }
-  return null;
-};
+/** A function, method or arrow under analysis: a method, a program or a local helper. */
+interface Unit {
+  readonly id: string;
+  readonly kind: 'method' | 'program' | 'helper';
+  readonly name: string;
+  readonly location: SourceLocation;
+  readonly exported: boolean;
+  spanName: string | null;
+  requires: ReadonlyArray<string>;
+  body: Node;
+  readonly calls: Set<string>;
+}
 
-/** The object a service factory returns: its implementation. */
-const findReturnedObject = (factory: FunctionNode): ObjectLiteralExpression | null => {
-  const body = factory.body;
-  if (!body) return null;
-  if (isObjectLiteralExpression(body)) return body;
-  if (!isBlock(body)) return null;
-  for (const statement of body.statements) {
-    if (!isReturnStatement(statement)) continue;
-    const object = resolveObjectLiteral(statement.expression, factory);
-    if (object) return object;
-  }
-  return null;
-};
-
-const findFactoryFunction = (expression: Node | undefined): FunctionNode | null => {
-  if (!expression) return null;
-  const candidates = [
-    ...(isArrowFunction(expression) || isFunctionExpression(expression) ? [expression] : []),
-    ...descendants(expression).filter(
-      (node): node is ArrowFunction | FunctionExpression =>
-        isArrowFunction(node) || isFunctionExpression(node),
-    ),
-  ];
-  return candidates.find((candidate) => findReturnedObject(candidate)) ?? candidates[0] ?? null;
-};
-
-const findEffectFunction = (implementation: Node | undefined): FunctionNode | null => {
-  if (!implementation) return null;
-  if (isFunctionNode(implementation)) return implementation;
-  return descendants(implementation).find(isFunctionNode) ?? null;
-};
-
-/** The first literal passed to `*.fn(...)` or `*.withSpan(...)` in `node`. */
-const findSpanName = (node: Node | undefined): string | null => {
-  if (!node) return null;
-  const calls: Array<CallExpression> = [
-    ...(isCallExpression(node) ? [node] : []),
-    ...descendantsWhere(node, isCallExpression),
-  ];
-  for (const call of calls) {
-    const callee = call.expression;
-    if (!isPropertyAccessExpression(callee)) continue;
-    const name = callee.name.getText();
-    if (name !== 'fn' && name !== 'withSpan') continue;
-    const spanName = literalText(call.arguments[0]);
-    if (spanName) return spanName;
-  }
-  return null;
-};
-
-const propertyName = (node: Node): string | null =>
-  isPropertyAssignment(node) ||
-  isShorthandPropertyAssignment(node) ||
-  isMethodDeclaration(node) ||
-  isPropertySignatureDeclaration(node) ||
-  isMethodSignatureDeclaration(node)
-    ? node.name.getText()
-    : null;
-
-const methodImplementation = (property: Node, factory: Node): Node | null => {
-  if (isPropertyAssignment(property)) return property.initializer;
-  if (isShorthandPropertyAssignment(property)) {
-    return variableNamed(factory, property.name.getText())?.initializer ?? null;
-  }
-  if (isMethodDeclaration(property)) return property;
-  return null;
-};
-
-const propertyAccessPath = (node: Node) => {
-  const properties: Array<string> = [];
-  let expression = node;
-  while (isPropertyAccessExpression(expression)) {
-    properties.unshift(expression.name.getText());
-    expression = expression.expression;
-  }
-  return { root: isIdentifier(expression) ? expression.text : null, properties };
-};
-
-export const analyze = ({
-  sourceFiles,
-  projectRoot,
-  sourceRoot,
-  conventions,
-}: AnalyzeInput): ArchitectureGraph => {
+export const analyze = ({ checker, sourceFiles, projectRoot }: AnalyzeInput): ArchitectureGraph => {
+  const nodesByFile = new Map(sourceFiles.map((file) => [file, descendants(file)]));
+  const allNodes = [...nodesByFile.values()].flat();
   const location = (node: Node): SourceLocation => {
     const sourceFile = node.getSourceFile();
     return {
@@ -267,317 +125,332 @@ export const analyze = ({
       line: sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1,
     };
   };
-  const domainOf = (sourceFile: SourceFile) => {
-    const segments = path.relative(sourceRoot, sourceFile.fileName).split(path.sep);
-    return segments.length > 1 && segments[0] ? segments[0] : 'application';
-  };
-  const groupSuffixes = sortedByLength(Object.keys(conventions.groups));
-  const groupOf = (sourceFile: SourceFile) => {
-    const fileName = path.basename(sourceFile.fileName);
-    const suffix = groupSuffixes.find((candidate) => fileName.endsWith(candidate));
-    return suffix ? (conventions.groups[suffix] ?? 'other') : 'other';
-  };
-  const kindSuffixes = sortedByLength(Object.keys(conventions.kinds));
-  const kindOf = (name: string) => {
-    const suffix = kindSuffixes.find((candidate) => name.endsWith(candidate));
-    return suffix ? (conventions.kinds[suffix] ?? 'context') : 'context';
+  const resolve = (symbol: TsSymbol | undefined) =>
+    symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  /** `Effect<A, E, R>`, directly or as what a function returns. */
+  const effectOf = (type: Type | undefined): Type | undefined => {
+    if (!type) return undefined;
+    if (type.getSymbol()?.name === 'Effect' && isFromEffect(type.getSymbol())) return type;
+    const [signature] = checker.getSignaturesOfType(type, 0);
+    const result = signature && checker.getReturnTypeOfSignature(signature);
+    return result?.getSymbol()?.name === 'Effect' && isFromEffect(result.getSymbol())
+      ? result
+      : undefined;
   };
 
-  // 1. Services: classes extending `Context.Service`, their shape and their `make`.
-  const services = new Map<string, MutableService>();
-  const factories = new Map<string, FunctionNode>();
-  for (const sourceFile of sourceFiles) {
-    for (const declaration of sourceFile.statements) {
-      if (!isClassDeclaration(declaration) || !declaration.name) continue;
-      const heritage = declaration.heritageClauses
-        ?.find((clause) => clause.token === SyntaxKind.ExtendsKeyword)
-        ?.types.at(0);
-      if (!heritage?.getText().includes('Context.Service')) continue;
-      const name = declaration.name.text;
-      const heritageNodes = descendants(heritage);
-      const service: MutableService = {
-        id: name,
-        name,
-        kind: kindOf(name),
-        key: heritageNodes.map(literalText).find((value) => value?.includes('/') ?? false) ?? name,
-        domain: domainOf(sourceFile),
-        ...location(declaration),
-        methods: [],
-        dependencies: [],
-      };
-      const shape = heritageNodes.find(isTypeLiteralNode);
-      for (const member of shape?.members ?? []) {
-        const methodName = propertyName(member);
-        if (!methodName || !member.getText().includes('Effect<')) continue;
-        service.methods.push({
-          id: `${name}.${methodName}`,
-          name: methodName,
-          spanName: `${name}.${methodName}`,
-          ...location(member),
-        });
+  // 1. Services: classes whose instance has a literal `key` and a `Service` shape.
+  const services = new Map<
+    string,
+    {
+      readonly service: Omit<ArchitectureService, 'methods' | 'requires' | 'layers'>;
+      readonly shape: Type;
+      readonly methods: Map<string, ReadonlyArray<string>>;
+      requires: ReadonlyArray<string>;
+      readonly layers: Array<string>;
+    }
+  >();
+  const keyByTypeId = new Map<number, string>();
+  /** A shape property's declaration → `<key>#<method>`. */
+  const methodByDeclaration = new Map<string, string>();
+  for (const node of allNodes) {
+    if (!isClassDeclaration(node) || !node.name) continue;
+    const symbol = checker.getSymbolAtLocation(node.name);
+    if (!symbol) continue;
+    const instance = checker.getDeclaredTypeOfSymbol(symbol);
+    const keyProperty = checker.getPropertyOfType(instance, 'key');
+    const shapeProperty = checker.getPropertyOfType(instance, 'Service');
+    if (!keyProperty || !shapeProperty) continue;
+    if (!checker.getPropertyOfType(instance, '~effect/Context/Service')) continue;
+    const keyType = checker.getTypeOfSymbol(keyProperty);
+    const key = keyType?.isStringLiteralType() ? keyType.value : node.name.text;
+    const shape = checker.getTypeOfSymbol(shapeProperty);
+    if (!shape) continue;
+    const methods = new Map<string, ReadonlyArray<string>>();
+    for (const property of checker.getPropertiesOfType(shape)) {
+      if (!effectOf(checker.getTypeOfSymbol(property))) continue;
+      const declarations = property.declarations.map(handleKey);
+      methods.set(property.name, declarations);
+      for (const declaration of declarations) {
+        methodByDeclaration.set(declaration, `${key}#${property.name}`);
       }
-      const make = heritageNodes
-        .filter(isObjectLiteralExpression)
-        .flatMap((object) =>
-          object.properties.filter((property) => propertyName(property) === 'make'),
+    }
+    services.set(key, {
+      service: { key, name: node.name.text, ...location(node) },
+      shape,
+      methods,
+      requires: [],
+      layers: [],
+    });
+    keyByTypeId.set(instance.id, key);
+  }
+
+  /** A requirement by its service key: ours, or a library's; else its printed type. */
+  const keyOf = (type: Type): string | null => {
+    const known = keyByTypeId.get(type.id);
+    if (known) return known;
+    const keyProperty = type.isObjectType() ? checker.getPropertyOfType(type, 'key') : undefined;
+    const keyType = keyProperty && checker.getTypeOfSymbol(keyProperty);
+    if (keyType?.isStringLiteralType()) return keyType.value;
+    if (type.flags & genericFlags) return null;
+    return checker.typeToString(type);
+  };
+  const keysOf = (type: Type | undefined) =>
+    type ? unique(membersOf(type).flatMap((member) => keyOf(member) ?? [])).toSorted() : [];
+
+  // 2. Layers: every variable or property typed `Layer<ROut, E, RIn>`.
+  const layers: Array<ArchitectureLayer & { readonly body: Node | undefined }> = [];
+  const layerByDeclaration = new Map<string, string>();
+  for (const node of allNodes) {
+    if (!(isVariableDeclaration(node) || isPropertyDeclaration(node))) continue;
+    if (!isIdentifier(node.name)) continue;
+    const type = checker.getTypeAtLocation(node.name);
+    if (type?.getSymbol()?.name !== 'Layer' || !isFromEffect(type.getSymbol())) continue;
+    if (!isTypeReference(type)) continue;
+    const [provides, error, requires] = checker.getTypeArguments(type);
+    const owner =
+      isPropertyDeclaration(node) && node.parent && isClassDeclaration(node.parent)
+        ? node.parent.name?.text
+        : undefined;
+    const id = owner ? `${owner}.${node.name.text}` : node.name.text;
+    const layer = {
+      id,
+      ...location(node),
+      provides: keysOf(provides),
+      requires: keysOf(requires),
+      errors: error ? membersOf(error).map((member) => checker.typeToString(member)) : [],
+      uses: [],
+      body: node.initializer,
+    };
+    layers.push(layer);
+    for (const declaration of checker.getSymbolAtLocation(node.name)?.declarations ?? []) {
+      layerByDeclaration.set(handleKey(declaration), id);
+    }
+    for (const key of layer.provides) {
+      const entry = services.get(key);
+      if (!entry) continue;
+      entry.layers.push(id);
+      entry.requires = unique([...entry.requires, ...layer.requires]).toSorted();
+    }
+  }
+
+  /** What each identifier or property name in `node` refers to, imports followed. */
+  const referencesIn = (node: Node) => {
+    const names = descendants(node).flatMap((child) => {
+      if (isPropertyAccessExpression(child)) return [child.name];
+      if (isIdentifier(child) && !(child.parent && isPropertyAccessExpression(child.parent))) {
+        return [child];
+      }
+      return [];
+    });
+    return names.length === 0
+      ? []
+      : checker.getSymbolAtLocation(names).flatMap((symbol) => resolve(symbol)?.declarations ?? []);
+  };
+
+  const finishedLayers: Array<ArchitectureLayer> = layers.map(({ body, ...layer }) => ({
+    id: layer.id,
+    file: layer.file,
+    line: layer.line,
+    provides: layer.provides,
+    requires: layer.requires,
+    errors: layer.errors,
+    uses: body
+      ? unique(
+          referencesIn(body).flatMap((declaration) => {
+            const used = layerByDeclaration.get(handleKey(declaration));
+            return used && used !== layer.id ? [used] : [];
+          }),
         )
-        .at(0);
-      if (make && isPropertyAssignment(make)) {
-        const factory = findFactoryFunction(make.initializer);
-        if (factory) factories.set(name, factory);
+      : [],
+  }));
+
+  // 3. Units: every declaration typed `Effect` or `(…) => Effect`.
+  const spanNameOf = (node: Node | undefined): string | null => {
+    if (!node) return null;
+    for (const call of [node, ...descendants(node)]) {
+      if (!isCallExpression(call) || !isPropertyAccessExpression(call.expression)) continue;
+      const name = call.expression.name.text;
+      if (name !== 'fn' && name !== 'withSpan') continue;
+      const spanName = literalText(call.arguments[0]);
+      if (spanName && isFromEffect(resolve(checker.getSymbolAtLocation(call.expression)))) {
+        return spanName;
       }
-      services.set(name, service);
     }
-  }
-
-  const serviceNames = sortedByLength(services.keys());
-  const servicePatterns = serviceNames.map(
-    (name) => [name, new RegExp(`\\b${escapeRegExp(name)}\\b`)] as const,
-  );
-  const findServiceName = (text: string) =>
-    servicePatterns.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
-
-  /** Local variables bound with `yield*` to a service: `const orders = yield* Orders`. */
-  const collectAliases = (scope: Node, inherited = new Map<string, string>()) => {
-    const aliases = new Map(inherited);
-    for (const declaration of descendantsWhere(scope, isVariableDeclaration)) {
-      if (!isIdentifier(declaration.name)) continue;
-      const text = declaration.initializer?.getText();
-      if (!text?.includes('yield')) continue;
-      const serviceName = findServiceName(text);
-      if (serviceName) aliases.set(declaration.name.text, serviceName);
-    }
-    return aliases;
+    return null;
+  };
+  /** The service whose shape an object literal implements: `Layer.effect(Service, { … })`. */
+  const implementedService = (object: Node) => {
+    const contextual = isObjectLiteralExpression(object)
+      ? checker.getContextualType(object)
+      : undefined;
+    if (!contextual) return undefined;
+    return [...services.values()].find(
+      ({ shape }) =>
+        shape.id === contextual.id ||
+        (checker.isTypeAssignableTo(contextual, shape) &&
+          checker.isTypeAssignableTo(shape, contextual)),
+    );
   };
 
-  // 2. Implementations given to `Layer.effect(Service, ...)` for services without `make`.
-  for (const sourceFile of sourceFiles) {
-    for (const call of descendantsWhere(sourceFile, isCallExpression)) {
-      if (call.expression.getText() !== 'Layer.effect') continue;
-      const [serviceArgument, implementationArgument] = call.arguments;
-      if (!serviceArgument || !implementationArgument) continue;
-      const serviceName = findServiceName(serviceArgument.getText());
-      if (!serviceName || factories.has(serviceName)) continue;
-      const factory = findFactoryFunction(implementationArgument);
-      if (factory) factories.set(serviceName, factory);
+  const units = new Map<string, Unit>();
+  /** A declaration → the unit it is, for methods declared in a shape and implemented elsewhere. */
+  const unitByDeclaration = new Map<string, string>();
+  const shorthands: Array<{ readonly unit: Unit; readonly node: Node }> = [];
+  for (const [sourceFile, nodes] of nodesByFile) {
+    const exportList = exportListOf(sourceFile);
+    for (const node of nodes) {
+      const isVariable = isVariableDeclaration(node) && isIdentifier(node.name);
+      const isProperty =
+        isPropertyAssignment(node) ||
+        isShorthandPropertyAssignment(node) ||
+        isMethodDeclaration(node);
+      if (!isVariable && !isProperty) continue;
+      const symbol = checker.getSymbolAtLocation(node.name);
+      const declaration =
+        symbol?.declarations.find((candidate) => candidate.path === sourceFile.fileName) ??
+        symbol?.declarations[0];
+      if (!symbol || !declaration) continue;
+      const effect = effectOf(checker.getTypeOfSymbol(symbol));
+      if (!effect) continue;
+      const name = node.name.getText();
+      const declarationKey = handleKey(declaration);
+      let method = methodByDeclaration.get(declarationKey);
+      if (!method && isProperty && node.parent) {
+        const implemented = implementedService(node.parent);
+        if (implemented?.methods.has(name)) method = `${implemented.service.key}#${name}`;
+      }
+      const statement = node.parent?.parent;
+      const topLevel =
+        isVariable && statement !== undefined && isVariableStatement(statement)
+          ? statement.parent === sourceFile
+          : false;
+      const exported =
+        topLevel &&
+        statement !== undefined &&
+        isVariableStatement(statement) &&
+        ((statement.modifiers?.some((modifier) => modifier.kind === SyntaxKind.ExportKeyword) ??
+          false) ||
+          exportList.has(name));
+      const body =
+        isPropertyAssignment(node) || isVariableDeclaration(node)
+          ? (node.initializer ?? node)
+          : node;
+      const id = method ?? (topLevel ? `${location(node).file}#${name}` : declarationKey);
+      const unit: Unit = {
+        id,
+        kind: method ? 'method' : topLevel ? 'program' : 'helper',
+        name: method ? method.slice(method.lastIndexOf('#') + 1) : name,
+        location: location(node),
+        exported,
+        spanName: spanNameOf(body),
+        requires: isTypeReference(effect) ? keysOf(checker.getTypeArguments(effect)[2]) : [],
+        body,
+        calls: new Set(),
+      };
+      units.set(id, unit);
+      unitByDeclaration.set(declarationKey, id);
+      if (isShorthandPropertyAssignment(node)) shorthands.push({ unit, node });
     }
   }
-
-  // 3. Methods from the returned implementation, which carry the real span names.
-  const methodImplementations = new Map<string, { node: Node; serviceName: string }>();
-  const helperImplementations = new Map<string, FunctionNode>();
-  const serviceAliases = new Map<string, Map<string, string>>();
-  for (const [serviceName, factory] of factories) {
-    const service = services.get(serviceName);
-    if (!service) continue;
-    const aliases = collectAliases(factory);
-    serviceAliases.set(serviceName, aliases);
-    service.dependencies = [...new Set(aliases.values())]
-      .filter((dependency) => dependency !== serviceName)
-      .toSorted();
-    const returned = findReturnedObject(factory);
-    if (returned) {
-      const methods: Array<ArchitectureMethod> = [];
-      for (const property of returned.properties) {
-        const methodName = propertyName(property);
-        if (!methodName) continue;
-        const implementation = methodImplementation(property, factory);
-        if (!implementation) continue;
-        const method = {
-          id: `${serviceName}.${methodName}`,
-          name: methodName,
-          spanName: findSpanName(implementation) ?? `${serviceName}.${methodName}`,
-          ...location(property),
-        };
-        methods.push(method);
-        methodImplementations.set(method.id, {
-          node: findEffectFunction(implementation) ?? implementation,
-          serviceName,
-        });
-      }
-      if (methods.length > 0) service.methods = methods;
-    }
-    for (const declaration of descendantsWhere(factory, isVariableDeclaration)) {
-      if (!isIdentifier(declaration.name)) continue;
-      const implementation = findEffectFunction(declaration.initializer);
-      if (implementation) {
-        helperImplementations.set(`${serviceName}.${declaration.name.text}`, implementation);
-      }
-    }
+  for (const [declaration, method] of methodByDeclaration) {
+    if (units.has(method)) unitByDeclaration.set(declaration, method);
+  }
+  // `return { refund }`: the method is the local `refund`, which then is no helper of its own.
+  for (const { unit, node } of shorthands) {
+    if (!isShorthandPropertyAssignment(node)) continue;
+    const local = checker.getShorthandAssignmentValueSymbol(node)?.declarations[0];
+    const helper = local && units.get(unitByDeclaration.get(handleKey(local)) ?? '');
+    if (!local || !helper || helper === unit) continue;
+    unit.spanName ??= helper.spanName;
+    unit.body = helper.body;
+    units.delete(helper.id);
+    unitByDeclaration.set(handleKey(local), unit.id);
   }
 
-  const knownMethods = new Map(
-    [...services.values()].map((service) => [
-      service.name,
-      new Set(service.methods.map((method) => method.name)),
-    ]),
-  );
-  const isKnownMethod = (service: string, method: string | undefined): method is string =>
-    method !== undefined && (knownMethods.get(service)?.has(method) ?? false);
-
-  // 4. Use cases: exported named programs in use-case files.
-  const useCases: Array<ArchitectureUseCase> = [];
-  for (const sourceFile of sourceFiles) {
-    if (groupOf(sourceFile) !== 'usecase') continue;
-    const exported = exportedNames(sourceFile);
-    for (const declaration of topLevelVariables(sourceFile)) {
-      if (!isExported(declaration, exported)) continue;
-      const initializer = declaration.initializer;
-      const spanName = findSpanName(initializer);
-      const implementation = findEffectFunction(initializer);
-      if (!spanName || !implementation) continue;
-      const aliases = collectAliases(implementation);
-      const calls: Array<string> = [];
-      for (const access of descendantsWhere(implementation, isPropertyAccessExpression)) {
-        const { root, properties } = propertyAccessPath(access);
-        const targetService = root ? aliases.get(root) : undefined;
-        const targetMethod = properties[0];
-        if (!targetService || !isKnownMethod(targetService, targetMethod)) continue;
-        calls.push(`${targetService}.${targetMethod}`);
-      }
-      useCases.push({
-        id: `usecase:${spanName}`,
-        name: declaration.name.getText(),
-        spanName,
-        domain: domainOf(sourceFile),
-        ...location(declaration),
-        dependencies: [...new Set(aliases.values())].toSorted(),
-        calls: [...new Set(calls)].toSorted(),
-      });
+  // 4. Calls: the references in each unit that resolve to another unit.
+  for (const unit of units.values()) {
+    for (const declaration of referencesIn(unit.body)) {
+      const target = unitByDeclaration.get(handleKey(declaration));
+      if (target && target !== unit.id && units.has(target)) unit.calls.add(target);
     }
   }
-
-  // 5. Method → method calls across services, following local helpers of the source service.
-  const methodEdges: Array<ArchitectureEdge> = [];
-  const collectMethodEdges = (
-    source: { id: string; serviceName: string },
-    node: Node,
-    aliases: Map<string, string>,
-    visitedHelpers: Set<string>,
-    via: string | null,
-  ) => {
-    const localAliases = collectAliases(node, aliases);
-    for (const access of descendantsWhere(node, isPropertyAccessExpression)) {
-      const { root, properties } = propertyAccessPath(access);
-      const targetService = root ? localAliases.get(root) : undefined;
-      if (!targetService || targetService === source.serviceName) continue;
-      const targetMethod = properties[0];
-      if (!isKnownMethod(targetService, targetMethod)) continue;
-      methodEdges.push({
-        kind: 'calls',
-        from: source.id,
-        to: `${targetService}.${targetMethod}`,
-        sourceService: source.serviceName,
-        targetService,
-        ...(via ? { via } : {}),
-      });
-    }
-    for (const call of descendantsWhere(node, isCallExpression)) {
-      if (!isIdentifier(call.expression)) continue;
-      const helperName = call.expression.text;
-      const helperId = `${source.serviceName}.${helperName}`;
-      const helper = helperImplementations.get(helperId);
-      if (!helper || visitedHelpers.has(helperId)) continue;
-      visitedHelpers.add(helperId);
-      collectMethodEdges(source, helper, localAliases, visitedHelpers, helperName);
-    }
+  /** A call through a local helper is a call of its caller. */
+  const callsOf = (unit: Unit) => {
+    const result = new Set<string>();
+    const seen = new Set<string>([unit.id]);
+    const visit = (calls: Iterable<string>) => {
+      for (const id of calls) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const target = units.get(id);
+        if (target?.kind === 'helper') visit(target.calls);
+        else if (target) result.add(id);
+      }
+    };
+    visit(unit.calls);
+    return [...result].toSorted();
   };
-  for (const [id, { node, serviceName }] of methodImplementations) {
-    collectMethodEdges(
-      { id, serviceName },
-      node,
-      serviceAliases.get(serviceName) ?? new Map(),
-      new Set(),
-      null,
-    );
-  }
 
-  const dependencyEdges: Array<ArchitectureEdge> = [...services.values()].flatMap((service) =>
-    service.dependencies.map((dependency) => ({
-      kind: 'requires' as const,
-      from: service.name,
-      to: dependency,
-      sourceService: service.name,
-      targetService: dependency,
-    })),
+  const finishedServices: Array<ArchitectureService> = [...services.values()]
+    .map(({ service, methods, requires, layers: provided }) => ({
+      key: service.key,
+      name: service.name,
+      file: service.file,
+      line: service.line,
+      methods: [...methods.keys()]
+        .map((name): ArchitectureMethod => {
+          const id = `${service.key}#${name}`;
+          const unit = units.get(id);
+          // Without an implementation in the project, the method is located at its service.
+          return {
+            id,
+            name,
+            spanName: unit?.spanName ?? null,
+            calls: unit ? callsOf(unit) : [],
+            file: unit?.location.file ?? service.file,
+            line: unit?.location.line ?? service.line,
+          };
+        })
+        .toSorted((left, right) => left.name.localeCompare(right.name)),
+      requires,
+      layers: provided.toSorted(),
+    }))
+    .toSorted((left, right) => left.key.localeCompare(right.key));
+  const programs: Array<ArchitectureProgram> = [...units.values()]
+    .filter((unit) => unit.kind === 'program')
+    .map((unit) => ({
+      id: unit.id,
+      name: unit.name,
+      spanName: unit.spanName,
+      exported: unit.exported,
+      requires: unit.requires,
+      calls: callsOf(unit),
+      file: unit.location.file,
+      line: unit.location.line,
+    }))
+    .toSorted((left, right) => left.id.localeCompare(right.id));
+  const sortedLayers = finishedLayers.toSorted((left, right) => left.id.localeCompare(right.id));
+  const methodCount = finishedServices.reduce(
+    (count, service) => count + service.methods.length,
+    0,
   );
-  const edges = [...dependencyEdges, ...methodEdges]
-    .filter(
-      (edge, index, all) =>
-        all.findIndex(
-          (candidate) =>
-            candidate.kind === edge.kind &&
-            candidate.from === edge.from &&
-            candidate.to === edge.to &&
-            candidate.via === edge.via,
-        ) === index,
-    )
-    .toSorted((left, right) =>
-      `${left.from}:${left.to}`.localeCompare(`${right.from}:${right.to}`),
-    );
-
-  // 6. Layer roots: variables merging service layers.
-  const layerRoots: Array<ArchitectureLayerRoot> = [];
-  for (const sourceFile of sourceFiles) {
-    for (const declaration of topLevelVariables(sourceFile)) {
-      const text = declaration.initializer?.getText();
-      if (!text?.includes('Layer.mergeAll')) continue;
-      const provided = serviceNames.filter((name) => text.includes(`${name}.`)).toSorted();
-      if (provided.length === 0) continue;
-      const name = declaration.name.getText();
-      layerRoots.push({ id: name, name, services: provided, ...location(declaration) });
-    }
-  }
-
-  // 7. Programs: every span name, owned by a use case, a method, or the file it lives in.
-  for (const service of services.values()) service.methods = service.methods.toSorted(byName);
-  const sortedServices: Array<ArchitectureService> = [...services.values()].toSorted(byName);
-  const programs = new Map<string, ArchitectureProgram>();
-  for (const useCase of useCases) {
-    programs.set(useCase.spanName, { ...useCase, group: 'usecase', owner: null });
-  }
-  for (const service of sortedServices) {
-    for (const method of service.methods) {
-      programs.set(method.spanName, {
-        ...method,
-        domain: service.domain,
-        group: service.kind,
-        owner: service.name,
-      });
-    }
-  }
-  for (const sourceFile of sourceFiles) {
-    for (const declaration of descendantsWhere(sourceFile, isVariableDeclaration)) {
-      const spanName = findSpanName(declaration.initializer);
-      if (!spanName || programs.has(spanName)) continue;
-      programs.set(spanName, {
-        id: `program:${spanName}`,
-        name: declaration.name.getText(),
-        spanName,
-        domain: domainOf(sourceFile),
-        group: groupOf(sourceFile),
-        owner: null,
-        ...location(declaration),
-      });
-    }
-  }
-  const sortedPrograms = [...programs.values()].toSorted(bySpanName);
-
   return {
+    version: 2,
     generatedAt: new Date().toISOString(),
-    services: sortedServices,
-    useCases: useCases.toSorted(bySpanName),
-    programs: sortedPrograms,
-    edges,
-    layerRoots: layerRoots.toSorted(byName),
+    services: finishedServices,
+    programs,
+    layers: sortedLayers,
     stats: {
-      services: sortedServices.length,
-      methods: sortedServices.reduce((count, service) => count + service.methods.length, 0),
-      programs: sortedPrograms.length,
-      useCases: useCases.length,
-      useCaseCalls: useCases.reduce((count, useCase) => count + useCase.calls.length, 0),
-      serviceDependencies: dependencyEdges.length,
-      methodCalls: methodEdges.length,
+      services: finishedServices.length,
+      methods: methodCount,
+      programs: programs.length,
+      layers: sortedLayers.length,
+      calls:
+        finishedServices.reduce(
+          (count, service) =>
+            count + service.methods.reduce((sum, method) => sum + method.calls.length, 0),
+          0,
+        ) + programs.reduce((count, program) => count + program.calls.length, 0),
     },
   };
 };

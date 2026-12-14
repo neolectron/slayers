@@ -9,7 +9,7 @@ import * as BrowserHost from 'effect/ui/html/BrowserHost';
 import { TelemetryApi } from './api.ts';
 import { LoadServiceGraph, SavePreference } from './commands.ts';
 import { Dashboard, type DashboardProps } from './Dashboard.ts';
-import { hydrateHiddenNodes, hydrateLaneOrder, storageKeys } from './telemetry.ts';
+import { hydrateGrouping, hydrateHiddenNodes, hydrateLaneOrder, storageKeys } from './telemetry.ts';
 
 const props = Effect.gen(function* () {
   const store = yield* KeyValueStore.KeyValueStore;
@@ -23,6 +23,8 @@ const props = Effect.gen(function* () {
     hiddenNodeIds: hydrateHiddenNodes(yield* read(storageKeys.hidden)),
     laneOrder: laneOrder.laneOrder,
     hasCustomLaneOrder: laneOrder.isCustom,
+    grouping: hydrateGrouping(yield* read(storageKeys.grouping)),
+    revealAll: (yield* read(storageKeys.revealAll)) === 'true',
     reduceMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
   } satisfies DashboardProps;
 });

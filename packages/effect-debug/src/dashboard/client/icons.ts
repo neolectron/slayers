@@ -24,6 +24,10 @@ const icons = {
     ['path', 'm15 9-6 6'],
     ['path', 'm9 9 6 6'],
   ],
+  columns3: [
+    ['rect', 3, 3, 18, 18, 2],
+    ['path', 'M9 3v18M15 3v18'],
+  ],
   eye: [
     [
       'path',
@@ -64,6 +68,7 @@ const icons = {
   play: [
     ['path', 'M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z'],
   ],
+  plus: [['path', 'M5 12h14M12 5v14']],
   rotateCcw: [['path', 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5']],
   search: [
     ['circle', 11, 11, 8],

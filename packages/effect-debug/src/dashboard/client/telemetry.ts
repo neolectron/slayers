@@ -25,8 +25,6 @@ export interface TelemetrySpan {
   readonly attributes: Readonly<Record<string, string | number | boolean>>;
   readonly durationMs?: number;
   readonly status?: Status;
-  readonly programId?: string;
-  readonly group?: string;
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly logs?: ReadonlyArray<TelemetryLog>;
@@ -60,14 +58,49 @@ export interface RuntimeCall {
   readonly calls: number;
 }
 
+/** A layer built under `ServiceMap.observe`: the service keys it provides and read. */
+export interface LayerBuild {
+  readonly id: number;
+  readonly parent: number | null;
+  readonly provides: ReadonlyArray<string>;
+  readonly requires: ReadonlyArray<string>;
+  /** Keys its build could read: the services of layers built without the memo map show here. */
+  readonly context: ReadonlyArray<string>;
+  readonly startedAt: number;
+  readonly durationMs: number | null;
+  readonly status: 'running' | 'success' | 'failure';
+}
+
 export interface TelemetrySnapshot {
   readonly activeTraces: ReadonlyArray<TelemetryTrace>;
   readonly completedTraces: ReadonlyArray<TelemetryTrace>;
   readonly operations: ReadonlyArray<RuntimeOperation>;
   readonly calls: ReadonlyArray<RuntimeCall>;
+  readonly layers: ReadonlyArray<LayerBuild>;
 }
 
-/** The part of the `slayers-effect-graph` JSON the dashboard reads. */
+/** The part of the `slayers-effect-graph` JSON (version 2) the dashboard reads. */
+export interface StaticGraph {
+  readonly services: ReadonlyArray<{
+    readonly key: string;
+    readonly name: string;
+    readonly requires: ReadonlyArray<string>;
+    readonly methods: ReadonlyArray<{
+      readonly id: string;
+      readonly name: string;
+      readonly spanName: string | null;
+      readonly calls: ReadonlyArray<string>;
+    }>;
+  }>;
+  readonly programs: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly spanName: string | null;
+    readonly file: string;
+    readonly calls: ReadonlyArray<string>;
+  }>;
+}
+
 export interface ArchitectureMethod {
   readonly id: string;
   readonly name: string;
@@ -75,18 +108,11 @@ export interface ArchitectureMethod {
 }
 
 export interface ArchitectureService {
+  /** `service:<key>` for a service known by its key, else `runtime:<owner>`. */
   readonly id: string;
   readonly name: string;
-  readonly kind: string;
   readonly domain: string;
   readonly methods: ReadonlyArray<ArchitectureMethod>;
-}
-
-export interface ArchitectureUseCase {
-  readonly id: string;
-  readonly name: string;
-  readonly spanName: string;
-  readonly domain: string;
 }
 
 export interface ArchitectureProgram {
@@ -94,23 +120,36 @@ export interface ArchitectureProgram {
   readonly name: string;
   readonly spanName: string;
   readonly domain: string;
-  readonly group: string;
   readonly owner: string | null;
+}
+
+/** An edge known before any trace draws it: a dependency, or a call. */
+export interface ArchitectureEdge {
+  readonly from: string;
+  readonly to: string;
 }
 
 export interface ArchitectureGraph {
   readonly services: ReadonlyArray<ArchitectureService>;
-  readonly useCases: ReadonlyArray<ArchitectureUseCase>;
   readonly programs: ReadonlyArray<ArchitectureProgram>;
+  /** Between node ids. */
+  readonly edges: ReadonlyArray<ArchitectureEdge>;
+  /** Node ids of the services seen built: discovered before any span. */
+  readonly builtNodeIds: ReadonlyArray<string>;
 }
 
-export interface LaneNode {
+/** A node of the graph, before it has a lane. */
+export interface GraphNode {
   readonly id: string;
   readonly name: string;
   readonly domain: string;
-  readonly group: string;
   readonly spanNames: ReadonlyArray<string>;
   readonly methods: ReadonlyArray<ArchitectureMethod>;
+}
+
+/** A node in its lane: `group` is the lane's name, given by the grouping. */
+export interface LaneNode extends GraphNode {
+  readonly group: string;
 }
 
 export interface ArchitectureSearchOption {
@@ -128,6 +167,8 @@ export interface GraphEdge {
   readonly sourceSpanId: string;
   readonly playbackStartMs: number;
   readonly playbackEndMs: number;
+  /** A call seen in an earlier trace, not in the one on screen. */
+  readonly dormant?: true;
 }
 
 export interface EdgeGeometry {
@@ -246,30 +287,6 @@ export const replayVisualDurationMs = (
 
 // --- Formatting and constants -------------------------------------------------------------------
 
-export const groupLabels: Readonly<Record<string, string>> = {
-  usecase: 'Use cases',
-  service: 'Services',
-  repository: 'Repositories',
-  adapter: 'Adapters',
-  context: 'Context',
-  authorization: 'Authorization',
-  http: 'HTTP',
-  infrastructure: 'Infrastructure',
-  other: 'Other Effect programs',
-};
-
-export const groupOrder = [
-  'usecase',
-  'service',
-  'repository',
-  'adapter',
-  'authorization',
-  'http',
-  'context',
-  'infrastructure',
-  'other',
-] as const;
-
 export const formatDuration = (durationMs: number) => {
   if (durationMs < 1) return `${Math.round(durationMs * 1000)}µs`;
   if (durationMs < 1000) return `${durationMs.toFixed(durationMs < 10 ? 1 : 0)}ms`;
@@ -295,15 +312,6 @@ export const operationNameOf = (span: Pick<TelemetrySpan, 'name' | 'kind' | 'att
     : span.name;
 };
 
-const serviceKindOf = (name: string) => {
-  if (name.endsWith('Repository') || name.endsWith('Repo')) return 'repository';
-  if (name.endsWith('Adapter') || name.endsWith('Client') || name.endsWith('Gateway')) {
-    return 'adapter';
-  }
-  if (name.endsWith('UseCases') || name.endsWith('UseCase')) return 'usecase';
-  return 'service';
-};
-
 /** `Orders.get` → `['Orders', 'get']`: the owner before the last dot, the method after it. */
 export const splitQualifiedName = (name: string): readonly [string, string] | undefined => {
   const separator = name.lastIndexOf('.');
@@ -311,76 +319,299 @@ export const splitQualifiedName = (name: string): readonly [string, string] | un
   return [name.slice(0, separator), name.slice(separator + 1)];
 };
 
-/**
- * The lane of a span no static graph knows, from its name and kind: server spans are HTTP,
- * `Policy.*` authorization, SQL and client spans infrastructure and adapters, and
- * `Service.method` a service (or a repository, adapter… after the class name's suffix).
- */
-export const runtimeGroupOf = (name: string, kind: string): string => {
-  if (kind === 'server' || name.startsWith('http.')) return 'http';
-  if (name.startsWith('Policy.')) return 'authorization';
-  if (/^(kysely|sql|db|pg|redis|mongo)\./i.test(name)) return 'infrastructure';
-  if (kind === 'client' || kind === 'producer') return 'adapter';
-  const qualified = splitQualifiedName(name);
-  if (qualified && /^[A-Z]/.test(qualified[0])) return serviceKindOf(qualified[0]);
-  return 'other';
-};
+/** `app/Orders` → `Orders`: what a key names, for a service the static graph does not know. */
+export const serviceNameOfKey = (key: string) => key.slice(key.lastIndexOf('/') + 1) || key;
+
+export const serviceNodeId = (key: string) => `service:${key}`;
 
 /**
- * The service graph the server saw at runtime, shaped like the static one: every
- * `Owner.method` span becomes a method of an `Owner` node (`Orders`, `Policy`, `kysely`…) in the
- * lane `runtimeGroupOf` gives, and any other span (a server span) a program of its own.
+ * The service graph, from every source, joined by service key:
+ *
+ * - the static graph (`slayers-effect-graph`): services, their methods by span name, programs, and
+ *   what requires and calls what;
+ * - the layers built under `ServiceMap.observe`: a service for each key one provides or could
+ *   read, and its dependencies, the keys its build read;
+ * - the span names seen at runtime: an unknown `Owner.method` becomes a method of the service named
+ *   `Owner` (by class name or by the end of its key), else of a node `Owner` of its own; a span
+ *   without a dot, or a server span, a program of its own.
  */
-export const buildRuntimeGraph = (
+export const buildGraph = (
+  staticGraph: StaticGraph | null,
   operations: ReadonlyArray<RuntimeOperation>,
+  layers: ReadonlyArray<LayerBuild>,
 ): ArchitectureGraph => {
-  const services = new Map<string, { kind: string; methods: Array<ArchitectureMethod> }>();
+  const services = new Map<
+    string,
+    { id: string; name: string; domain: string; methods: Array<ArchitectureMethod> }
+  >();
   const programs: Array<ArchitectureProgram> = [];
+  /** Static method and program ids → node ids, for the static calls. */
+  const nodeOfStaticId = new Map<string, string>();
+  const pending: Array<ArchitectureEdge> = [];
+  const serviceFor = (key: string, name = serviceNameOfKey(key)) => {
+    const id = serviceNodeId(key);
+    let service = services.get(id);
+    if (service === undefined) {
+      service = { id, name, domain: key, methods: [] };
+      services.set(id, service);
+    }
+    return service;
+  };
+
+  for (const known of staticGraph?.services ?? []) {
+    const service = serviceFor(known.key, known.name);
+    for (const required of known.requires) {
+      pending.push({ from: service.id, to: serviceNodeId(required) });
+    }
+    for (const method of known.methods) {
+      nodeOfStaticId.set(method.id, service.id);
+      if (method.spanName === null) continue;
+      service.methods.push({ id: method.id, name: method.name, spanName: method.spanName });
+      programs.push({
+        id: method.id,
+        name: method.name,
+        spanName: method.spanName,
+        domain: known.key,
+        owner: known.name,
+      });
+    }
+  }
+  for (const program of staticGraph?.programs ?? []) {
+    if (program.spanName === null) continue;
+    nodeOfStaticId.set(program.id, program.id);
+    programs.push({
+      id: program.id,
+      name: program.name,
+      spanName: program.spanName,
+      domain: program.file,
+      owner: null,
+    });
+  }
+  const staticCalls = [
+    ...(staticGraph?.services.flatMap((service) => service.methods) ?? []),
+    ...(staticGraph?.programs ?? []),
+  ];
+
+  const built = new Set<string>();
+  for (const build of layers) {
+    for (const key of build.context) built.add(serviceFor(key).id);
+    for (const key of build.provides) {
+      built.add(serviceFor(key).id);
+      for (const required of build.requires) {
+        if (required !== key)
+          pending.push({ from: serviceNodeId(key), to: serviceNodeId(required) });
+      }
+    }
+  }
+
+  const ownerByName = new Map<string, string>();
+  for (const service of services.values()) {
+    ownerByName.set(service.name, service.id);
+    ownerByName.set(serviceNameOfKey(service.domain), service.id);
+  }
+  const knownSpans = new Set(programs.map((program) => program.spanName));
   for (const operation of operations.toSorted((left, right) =>
     left.name.localeCompare(right.name),
   )) {
-    const group = runtimeGroupOf(operation.name, operation.kind);
-    const qualified = group === 'http' ? undefined : splitQualifiedName(operation.name);
-    if (qualified) {
-      const [owner, method] = qualified;
-      const service = services.get(owner) ?? { kind: group, methods: [] };
-      service.methods.push({ id: operation.name, name: method, spanName: operation.name });
-      services.set(owner, service);
-      programs.push({
-        id: operation.name,
-        name: method,
-        spanName: operation.name,
-        domain: operation.kind,
-        group: service.kind,
-        owner,
-      });
-    } else {
+    if (knownSpans.has(operation.name)) continue;
+    const qualified = operation.kind === 'server' ? undefined : splitQualifiedName(operation.name);
+    if (qualified === undefined) {
       programs.push({
         id: `program:${operation.name}`,
         name: operation.name,
         spanName: operation.name,
         domain: operation.kind,
-        group,
         owner: null,
       });
+      continue;
+    }
+    const [owner, method] = qualified;
+    const id = ownerByName.get(owner) ?? `runtime:${owner}`;
+    let service = services.get(id);
+    if (service === undefined) {
+      service = { id, name: owner, domain: 'runtime', methods: [] };
+      services.set(id, service);
+    }
+    service.methods.push({ id: operation.name, name: method, spanName: operation.name });
+    programs.push({
+      id: operation.name,
+      name: method,
+      spanName: operation.name,
+      domain: operation.kind,
+      owner: service.name,
+    });
+  }
+
+  for (const unit of staticCalls) {
+    const from = nodeOfStaticId.get(unit.id);
+    for (const call of unit.calls) {
+      const to = nodeOfStaticId.get(call);
+      if (from !== undefined && to !== undefined) pending.push({ from, to });
     }
   }
+  const seen = new Set<string>();
+  const edges = pending.filter((edge) => {
+    const key = `${edge.from}\n${edge.to}`;
+    if (edge.from === edge.to || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   return {
-    services: [...services].map(([name, service]) => ({
-      id: `runtime:${name}`,
-      name,
-      kind: service.kind,
-      domain: 'runtime',
-      methods: service.methods,
-    })),
-    useCases: [],
+    services: [...services.values()].toSorted((left, right) => left.id.localeCompare(right.id)),
     programs,
+    edges,
+    builtNodeIds: [...built],
   };
+};
+
+// --- Grouping: which lane each node goes in -----------------------------------------------------
+
+/** A lane of the user's own: every node with a span name matching `pattern` goes in `lane`. */
+export interface GroupRule {
+  readonly lane: string;
+  /** A case-insensitive glob over the whole span name: `*` matches anything. */
+  readonly pattern: string;
+}
+
+/**
+ * How nodes are grouped into lanes: the first rule matching a node wins; otherwise a node
+ * serving HTTP goes in the handlers lane, and any other in the first `depth` segments of its dot
+ * path (`Orders.repo.find` at depth 1 → `Orders`, at depth 2 → `Orders.repo`).
+ */
+export interface Grouping {
+  readonly depth: number;
+  readonly rules: ReadonlyArray<GroupRule>;
+}
+
+export const defaultGrouping: Grouping = { depth: 1, rules: [] };
+
+export const maxGroupingDepth = 4;
+
+export const handlersLane = 'Handlers';
+
+/** The lane of spans whose name has no dot, and serve no HTTP: `checkout`, `main`… */
+export const topLevelLane = 'Top level';
+
+/** The dot path of the node owning a span: `Orders.repo.find` → `['Orders', 'repo']`. */
+export const ownerPathOf = (spanName: string): ReadonlyArray<string> =>
+  spanName
+    .split('.')
+    .filter((segment) => segment.length > 0)
+    .slice(0, -1);
+
+const globCache = new Map<string, RegExp>();
+
+/** Whether `name` matches the glob `pattern`, case-insensitively: `*Repository.*`, `Policy.*`. */
+export const globMatches = (pattern: string, name: string) => {
+  let regExp = globCache.get(pattern);
+  if (regExp === undefined) {
+    const source = pattern
+      .trim()
+      .split('*')
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+      .join('.*');
+    regExp = new RegExp(`^${source}$`, 'i');
+    globCache.set(pattern, regExp);
+  }
+  return regExp.test(name);
+};
+
+/** The span names of the operations served over HTTP: the server spans, by both their names. */
+export const buildServerSpanNames = (
+  operations: ReadonlyArray<RuntimeOperation>,
+  trace: TelemetryTrace | null,
+): ReadonlySet<string> =>
+  new Set([
+    ...operations.flatMap((operation) => (operation.kind === 'server' ? [operation.name] : [])),
+    ...(trace?.spans.flatMap((span) =>
+      span.kind === 'server' ? [span.name, operationNameOf(span)] : [],
+    ) ?? []),
+  ]);
+
+export const laneOf = (
+  node: GraphNode,
+  grouping: Grouping,
+  serverSpanNames: ReadonlySet<string>,
+): string => {
+  const names = [node.name, node.domain, ...node.spanNames];
+  const rule = grouping.rules.find(
+    (candidate) =>
+      candidate.pattern.trim() !== '' && names.some((name) => globMatches(candidate.pattern, name)),
+  );
+  if (rule) return rule.lane.trim() || rule.pattern.trim();
+  if (node.spanNames.some((name) => serverSpanNames.has(name))) return handlersLane;
+  // A service with no span yet is the path of its name.
+  const [spanName] = node.spanNames;
+  const path = spanName === undefined ? [node.name] : ownerPathOf(spanName);
+  return path.length === 0 ? topLevelLane : path.slice(0, Math.max(1, grouping.depth)).join('.');
+};
+
+export const assignLanes = (
+  nodes: ReadonlyArray<GraphNode>,
+  grouping: Grouping,
+  serverSpanNames: ReadonlySet<string>,
+): ReadonlyArray<LaneNode> =>
+  nodes.map((node) => ({ ...node, group: laneOf(node, grouping, serverSpanNames) }));
+
+/** What the eye reveals: the services seen built, and the nodes owning a span seen. */
+export const buildDiscoveredNodeIds = (
+  nodes: ReadonlyArray<GraphNode>,
+  operations: ReadonlyArray<RuntimeOperation>,
+  builtNodeIds: ReadonlyArray<string>,
+): ReadonlySet<string> => {
+  const seen = new Set(operations.map((operation) => operation.name));
+  return new Set([
+    ...builtNodeIds,
+    ...nodes.flatMap((node) => (node.spanNames.some((name) => seen.has(name)) ? [node.id] : [])),
+  ]);
+};
+
+/**
+ * Every call seen between two nodes, and every edge the graph knows (a dependency, a static call),
+ * but the ones the trace on screen already draws: faint edges joining the discovered nodes.
+ */
+export const buildDormantEdges = (
+  nodes: ReadonlyArray<GraphNode>,
+  calls: ReadonlyArray<RuntimeCall>,
+  traceEdges: ReadonlyArray<GraphEdge>,
+  graphEdges: ReadonlyArray<ArchitectureEdge> = [],
+): ReadonlyArray<GraphEdge> => {
+  const nodeIdBySpanName = new Map<string, string>();
+  for (const node of nodes) {
+    for (const name of node.spanNames) {
+      if (!nodeIdBySpanName.has(name)) nodeIdBySpanName.set(name, node.id);
+    }
+  }
+  const drawn = new Set(traceEdges.map((edge) => `${edge.from}\n${edge.to}`));
+  const edges: Array<GraphEdge> = [];
+  const pairs = [
+    ...calls.map((call) => ({
+      from: nodeIdBySpanName.get(call.from),
+      to: nodeIdBySpanName.get(call.to),
+    })),
+    ...graphEdges,
+  ];
+  for (const { from, to } of pairs) {
+    if (from === undefined || to === undefined || from === to) continue;
+    const key = `${from}\n${to}`;
+    if (drawn.has(key)) continue;
+    drawn.add(key);
+    edges.push({
+      id: `dormant:${from}:${to}`,
+      from,
+      to,
+      sourceSpanId: '',
+      playbackStartMs: 0,
+      playbackEndMs: 0,
+      dormant: true,
+    });
+  }
+  return edges;
 };
 
 /** Totals per node id, summed over the operations each node owns. */
 export const buildNodeStats = (
-  nodes: ReadonlyArray<LaneNode>,
+  nodes: ReadonlyArray<GraphNode>,
   operations: ReadonlyArray<RuntimeOperation>,
 ) => {
   const byName = new Map(operations.map((operation) => [operation.name, operation]));
@@ -452,7 +683,7 @@ export const buildArchitectureSearchOptions = (
       id: program.id,
       label: program.spanName,
       searchValue: `${program.name} ${program.spanName} ${program.domain}`,
-      group: groupLabels[program.group] ?? program.group,
+      group: 'Program',
       domain: program.domain,
     })) ?? []),
 ];
@@ -462,27 +693,16 @@ export const buildProgramBySpanName = (graph: ArchitectureGraph | undefined) =>
 
 export const buildArchitectureNodes = (
   graph: ArchitectureGraph | undefined,
-): ReadonlyArray<LaneNode> => {
+): ReadonlyArray<GraphNode> => {
   if (!graph) return [];
   const representedPrograms = new Set<string>();
-  const nodes: Array<LaneNode> = graph.useCases.map((useCase) => {
-    representedPrograms.add(useCase.spanName);
-    return {
-      id: useCase.id,
-      name: useCase.name,
-      domain: useCase.domain,
-      group: 'usecase',
-      spanNames: [useCase.spanName],
-      methods: [],
-    };
-  });
+  const nodes: Array<GraphNode> = [];
   for (const service of graph.services) {
     for (const method of service.methods) representedPrograms.add(method.spanName);
     nodes.push({
       id: service.id,
       name: service.name,
       domain: service.domain,
-      group: service.kind,
       spanNames: service.methods.map((method) => method.spanName),
       methods: service.methods,
     });
@@ -495,7 +715,6 @@ export const buildArchitectureNodes = (
       id: program.id,
       name: hasQualifiedSpanName ? program.spanName.slice(0, methodSeparator) : program.name,
       domain: program.domain,
-      group: program.group,
       spanNames: [program.spanName],
       methods: hasQualifiedSpanName
         ? [
@@ -512,7 +731,7 @@ export const buildArchitectureNodes = (
 };
 
 export const buildNodeIdByProgramId = (
-  architectureNodes: ReadonlyArray<LaneNode>,
+  architectureNodes: ReadonlyArray<GraphNode>,
   programBySpanName: ReadonlyMap<string, ArchitectureProgram>,
 ) => {
   const result = new Map<string, string>();
@@ -534,33 +753,25 @@ export const buildTraceSpansById = (trace: TelemetryTrace | null) =>
  */
 export const buildTraceNodeIdBySpanId = (
   trace: TelemetryTrace | null,
-  graph: ArchitectureGraph | undefined,
   programBySpanName: ReadonlyMap<string, ArchitectureProgram>,
   nodeIdByProgramId: ReadonlyMap<string, string>,
 ) => {
   const result = new Map<string, string>();
   for (const span of trace?.spans ?? []) {
     const operationName = operationNameOf(span);
-    const program = span.programId
-      ? graph?.programs.find((item) => item.id === span.programId)
-      : (programBySpanName.get(span.name) ?? programBySpanName.get(operationName));
+    const program = programBySpanName.get(span.name) ?? programBySpanName.get(operationName);
     const nodeId = program ? nodeIdByProgramId.get(program.id) : undefined;
     result.set(span.spanId, nodeId ?? `telemetry:${span.kind}:${operationName}`);
   }
   return result;
 };
 
-/** The lane of a fallback node: the span's own `group`, else the runtime heuristic. */
-export const fallbackGroupOf = (span: TelemetrySpan) =>
-  span.group && (groupOrder as ReadonlyArray<string>).includes(span.group)
-    ? span.group
-    : runtimeGroupOf(span.name, span.kind);
-
+/** The graph's nodes, plus one fallback node per span of the trace the graph does not know. */
 export const buildLaneNodes = (
-  architectureNodes: ReadonlyArray<LaneNode>,
+  architectureNodes: ReadonlyArray<GraphNode>,
   trace: TelemetryTrace | null,
   traceNodeIdBySpanId: ReadonlyMap<string, string>,
-): ReadonlyArray<LaneNode> => {
+): ReadonlyArray<GraphNode> => {
   const nodes = [...architectureNodes];
   const knownNodeIds = new Set(nodes.map((node) => node.id));
   for (const span of trace?.spans ?? []) {
@@ -572,7 +783,6 @@ export const buildLaneNodes = (
       id: nodeId,
       name: operationNameOf(span),
       domain: typeof route === 'string' ? route : span.kind,
-      group: fallbackGroupOf(span),
       spanNames: [span.name],
       methods: [],
     });
@@ -582,7 +792,7 @@ export const buildLaneNodes = (
 
 export const buildSearchOptions = (
   architectureSearchOptions: ReadonlyArray<ArchitectureSearchOption>,
-  laneNodes: ReadonlyArray<LaneNode>,
+  laneNodes: ReadonlyArray<GraphNode>,
 ): ReadonlyArray<ArchitectureSearchOption> => [
   ...architectureSearchOptions,
   ...laneNodes
@@ -591,7 +801,7 @@ export const buildSearchOptions = (
       id: node.id,
       label: node.name,
       searchValue: `${node.name} ${node.domain}`,
-      group: groupLabels[node.group] ?? node.group,
+      group: 'Span',
       domain: node.domain,
     })),
 ];
@@ -784,18 +994,17 @@ export const followedRunningSpanIdOf = (
 
 // --- Filtering, lane order, rows, layout key ----------------------------------------------------
 
+/** The nodes on screen: the shown ones (the trace's, or every discovered one), not hidden, matching. */
 export const filterNodes = (
-  architectureTrace: TelemetryTrace | null,
   laneNodes: ReadonlyArray<LaneNode>,
   hiddenNodeIds: ReadonlySet<string>,
-  traceNodeIds: ReadonlySet<string>,
+  shownNodeIds: ReadonlySet<string>,
   query: string,
 ) => {
-  if (!architectureTrace) return [];
   const normalizedQuery = query.trim().toLowerCase();
   return laneNodes.filter((node) => {
     if (hiddenNodeIds.has(node.id)) return false;
-    if (!traceNodeIds.has(node.id)) return false;
+    if (!shownNodeIds.has(node.id)) return false;
     return (
       normalizedQuery.length === 0 ||
       node.name.toLowerCase().includes(normalizedQuery) ||
@@ -820,10 +1029,10 @@ export const computeVisibleLaneOrder = (
 ) => {
   const visibleGroups = new Set(filteredNodes.map((node) => node.group));
   if (hasCustomLaneOrder) {
-    // Groups unknown to the stored order (a custom group of the static graph) go last.
+    // Lanes unknown to the stored order (a new path, a new rule) go last, by name.
     return [
       ...laneOrder.filter((group) => visibleGroups.has(group)),
-      ...[...visibleGroups].filter((group) => !laneOrder.includes(group)),
+      ...[...visibleGroups].filter((group) => !laneOrder.includes(group)).toSorted(),
     ];
   }
 
@@ -856,7 +1065,7 @@ export const computeVisibleLaneOrder = (
         (rightPosition?.depth ?? Number.POSITIVE_INFINITY) ||
       (leftPosition?.startedAt ?? Number.POSITIVE_INFINITY) -
         (rightPosition?.startedAt ?? Number.POSITIVE_INFINITY) ||
-      laneOrder.indexOf(left) - laneOrder.indexOf(right)
+      left.localeCompare(right)
     );
   });
 };
@@ -869,10 +1078,10 @@ export const buildTraceNodeRowsByGroup = (
   visibleLaneOrder: ReadonlyArray<string>,
 ) => {
   const rowsByGroup = new Map<string, ReadonlyArray<ReadonlyArray<LaneNode>>>();
-  if (!architectureTrace) return rowsByGroup;
 
+  // Without a trace (the services revealed before any span), every node has a row of its own.
   const spansByNodeId = new Map<string, Array<TelemetrySpan>>();
-  for (const span of architectureTrace.spans) {
+  for (const span of architectureTrace?.spans ?? []) {
     const nodeId = traceNodeIdBySpanId.get(span.spanId);
     if (!nodeId) continue;
     const spans = spansByNodeId.get(nodeId) ?? [];
@@ -942,10 +1151,9 @@ export const graphLayoutKeyOf = (
     })
     .join('|');
 
-export const visibleMethodsOf = (node: LaneNode, architectureTrace: TelemetryTrace | null) =>
-  node.methods.filter((method) =>
-    architectureTrace?.spans.some((span) => span.name === method.spanName),
-  );
+/** The methods of a node that ran: in the trace, or since the server started when revealed. */
+export const visibleMethodsOf = (node: GraphNode, seenSpanNames: ReadonlySet<string>) =>
+  node.methods.filter((method) => seenSpanNames.has(method.spanName));
 
 // --- Timeline markers, depth, counts ------------------------------------------------------------
 
@@ -1176,23 +1384,44 @@ export const centerScrollTop = (
 export const storageKeys = {
   hidden: 'slayers-effect-debug:hidden',
   laneOrder: 'slayers-effect-debug:lane-order',
+  grouping: 'slayers-effect-debug:grouping',
+  revealAll: 'slayers-effect-debug:reveal-all',
 } as const;
 
 export const hydrateLaneOrder = (storedLaneOrderValue: string | null) => {
   try {
     const storedLaneOrder: unknown = JSON.parse(storedLaneOrderValue ?? '[]');
-    const validStoredGroups = Array.isArray(storedLaneOrder)
-      ? storedLaneOrder.filter(
-          (value): value is string =>
-            typeof value === 'string' && groupOrder.some((group) => group === value),
-        )
+    const laneOrder = Array.isArray(storedLaneOrder)
+      ? [...new Set(storedLaneOrder.filter((value): value is string => typeof value === 'string'))]
       : [];
+    return { laneOrder, isCustom: laneOrder.length > 0 };
+  } catch {
+    return { laneOrder: [], isCustom: false };
+  }
+};
+
+export const clampGroupingDepth = (depth: number) =>
+  Math.min(maxGroupingDepth, Math.max(1, Math.round(depth)));
+
+export const hydrateGrouping = (stored: string | null): Grouping => {
+  try {
+    const parsed: unknown = JSON.parse(stored ?? 'null');
+    if (typeof parsed !== 'object' || parsed === null) return defaultGrouping;
+    const { depth, rules } = parsed as { depth?: unknown; rules?: unknown };
     return {
-      laneOrder: [...new Set([...validStoredGroups, ...groupOrder])],
-      isCustom: storedLaneOrderValue !== null && validStoredGroups.length > 0,
+      depth: typeof depth === 'number' ? clampGroupingDepth(depth) : defaultGrouping.depth,
+      rules: Array.isArray(rules)
+        ? rules.flatMap((rule: unknown) => {
+            if (typeof rule !== 'object' || rule === null) return [];
+            const { lane, pattern } = rule as { lane?: unknown; pattern?: unknown };
+            return typeof lane === 'string' && typeof pattern === 'string'
+              ? [{ lane, pattern }]
+              : [];
+          })
+        : [],
     };
   } catch {
-    return { laneOrder: [...groupOrder], isCustom: false };
+    return defaultGrouping;
   }
 };
 

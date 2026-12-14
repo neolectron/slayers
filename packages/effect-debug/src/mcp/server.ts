@@ -1,7 +1,7 @@
 /**
  * The MCP server: tools that search what the telemetry store kept (traces, logs, errors grouped,
  * metrics), and MCP Events (SEP-3415) that wake an agent when the program fails. Served on the same
- * `HttpRouter` as the dashboard, at `${path}/mcp`, in Streamable HTTP.
+ * debug server as the dashboard, at `/mcp`, in Streamable HTTP.
  *
  * Effect's `McpServer` answers the protocol and the tools. It does not know the Events methods, so a
  * router middleware answers `events/*` on the same URL before the request reaches it.
@@ -11,7 +11,6 @@
 import { Effect, Layer, Metric, Option, References, Schema, Stream } from 'effect';
 import { McpProtocol, McpServer, Tool, Toolkit } from 'effect/ai';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
-import { dashboardAttribute } from '../internal/dashboard.ts';
 import { LiveTelemetry, type LiveTelemetrySnapshot } from '../internal/liveTelemetryService.ts';
 import {
   eventDescriptors,
@@ -312,22 +311,27 @@ const heartbeatOf = (suggested: number | undefined) =>
  * read once, and `McpServer` reads the same bytes after.
  */
 const eventsMiddleware = (mcpPath: string) =>
-  HttpRouter.middleware(
-    (app) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        if (new URL(request.url, 'http://mcp').pathname !== mcpPath) return yield* app;
-        // The agent's requests stay out of the telemetry, like the dashboard's.
-        yield* Effect.annotateCurrentSpan(dashboardAttribute, true);
-        if (request.method !== 'POST') return yield* app;
-        const headerMethod = request.headers['mcp-method'];
-        if (headerMethod !== undefined && !headerMethod.startsWith('events/')) return yield* app;
-        const body = yield* Effect.orElseSucceed(request.text, () => '');
-        const rpc = decodeRpcRequest(body);
-        if (Option.isNone(rpc) || !rpc.value.method.startsWith('events/')) return yield* app;
-        return yield* answerEvents(rpc.value, request.headers['mcp-name']);
-      }),
-    { global: true },
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const router = yield* HttpRouter.HttpRouter;
+      // Taken where the layer is built: the router serving the requests may not hold it.
+      const events = yield* TelemetryEvents;
+      yield* router.addGlobalMiddleware((app) =>
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (new URL(request.url, 'http://mcp').pathname !== mcpPath) return yield* app;
+          if (request.method !== 'POST') return yield* app;
+          const headerMethod = request.headers['mcp-method'];
+          if (headerMethod !== undefined && !headerMethod.startsWith('events/')) return yield* app;
+          const body = yield* Effect.orElseSucceed(request.text, () => '');
+          const rpc = decodeRpcRequest(body);
+          if (Option.isNone(rpc) || !rpc.value.method.startsWith('events/')) return yield* app;
+          return yield* answerEvents(rpc.value, request.headers['mcp-name']).pipe(
+            Effect.provideService(TelemetryEvents, events),
+          );
+        }),
+      );
+    }),
   );
 
 const answerEvents = Effect.fnUntraced(function* (

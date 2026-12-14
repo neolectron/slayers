@@ -1,6 +1,9 @@
 /**
- * The JSON contract between the analyzer and the dashboard. `file` paths are relative to the
- * directory of the analyzed `tsconfig.json`, with `/` separators; `line` is 1-based.
+ * The JSON contract between the analyzer and the dashboard, read from the TypeScript checker.
+ * Services are named by their key (`'app/Orders'`): the key the running app knows them by, so the
+ * dashboard joins this graph with the layers it saw built and the spans it received. `file` paths
+ * are relative to the directory of the analyzed `tsconfig.json`, with `/` separators; `line` is
+ * 1-based.
  */
 
 /** Where a node is declared. */
@@ -9,98 +12,70 @@ export interface SourceLocation {
   readonly line: number;
 }
 
-/** A method of a service. Its `spanName` is the name of the span it opens at runtime. */
+/** A method of a service: a property of its shape that returns an `Effect`. */
 export interface ArchitectureMethod extends SourceLocation {
-  /** `<Service>.<method>`. */
+  /** `<service key>#<method>`. */
   readonly id: string;
   readonly name: string;
-  /** The literal passed to `Effect.fn(...)` or `Effect.withSpan(...)`, else `<Service>.<method>`. */
-  readonly spanName: string;
-}
-
-/** A `Context.Service` class. */
-export interface ArchitectureService extends SourceLocation {
-  /** The class name. */
-  readonly id: string;
-  readonly name: string;
-  /** From the class name suffix: `repository`, `adapter`, `service` or `context`. */
-  readonly kind: string;
-  /** The service key (`'app/Orders'`), or the class name when none contains a `/`. */
-  readonly key: string;
-  /** The first directory under the source root. */
-  readonly domain: string;
-  readonly methods: ReadonlyArray<ArchitectureMethod>;
-  /** Names of the services this one yields in its implementation. */
-  readonly dependencies: ReadonlyArray<string>;
-}
-
-/** An exported `Effect.fn` program in a use-case file. */
-export interface ArchitectureUseCase extends SourceLocation {
-  /** `usecase:<spanName>`. */
-  readonly id: string;
-  /** The exported variable name. */
-  readonly name: string;
-  readonly spanName: string;
-  readonly domain: string;
-  /** Names of the services it yields. */
-  readonly dependencies: ReadonlyArray<string>;
-  /** Method ids (`<Service>.<method>`) it calls. */
+  /** The literal given to `Effect.fn(…)` or `Effect.withSpan(…)` in its implementation, if any. */
+  readonly spanName: string | null;
+  /** Ids of the methods and programs it calls, through local helpers included. */
   readonly calls: ReadonlyArray<string>;
 }
 
-/** Anything that opens a span: use cases, service methods and other named `Effect.fn`s. */
+/** A `Context.Service` class of the project. */
+export interface ArchitectureService extends SourceLocation {
+  /** The service key, from the literal type of its `key`. */
+  readonly key: string;
+  /** The class name. */
+  readonly name: string;
+  readonly methods: ReadonlyArray<ArchitectureMethod>;
+  /** Keys of the services its layers require, from their `Layer<_, _, RIn>` type. */
+  readonly requires: ReadonlyArray<string>;
+  /** Ids of the layers that provide it. */
+  readonly layers: ReadonlyArray<string>;
+}
+
+/** A top-level `Effect`, or function returning one, that is no service method. */
 export interface ArchitectureProgram extends SourceLocation {
-  /** A use case or method id, or `program:<spanName>`. */
+  /** `<file>#<name>`. */
   readonly id: string;
   readonly name: string;
-  readonly spanName: string;
-  readonly domain: string;
-  /** `usecase`, a service kind, or the role of its file (see `GenerateOptions.groups`). */
-  readonly group: string;
-  /** The service that owns it, for methods. */
-  readonly owner: string | null;
-  readonly dependencies?: ReadonlyArray<string>;
-  readonly calls?: ReadonlyArray<string>;
+  readonly spanName: string | null;
+  readonly exported: boolean;
+  /** Keys of the services it requires, from its `Effect<_, _, R>` type. */
+  readonly requires: ReadonlyArray<string>;
+  /** Ids of the methods and programs it calls. */
+  readonly calls: ReadonlyArray<string>;
 }
 
-/**
- * `requires`: a service yields another one (`from`/`to` are service names).
- * `calls`: a method calls a method of another service (`from`/`to` are method ids).
- */
-export interface ArchitectureEdge {
-  readonly kind: 'requires' | 'calls';
-  readonly from: string;
-  readonly to: string;
-  readonly sourceService: string;
-  readonly targetService: string;
-  /** The local helper of the source service the call goes through. */
-  readonly via?: string;
-}
-
-/** A variable built with `Layer.mergeAll` that provides services. */
-export interface ArchitectureLayerRoot extends SourceLocation {
+/** A declaration typed `Layer<ROut, E, RIn>`. */
+export interface ArchitectureLayer extends SourceLocation {
+  /** `<Class>.<property>` for a static property, else the variable name. */
   readonly id: string;
-  readonly name: string;
-  readonly services: ReadonlyArray<string>;
+  /** Keys of the services it provides (ROut). */
+  readonly provides: ReadonlyArray<string>;
+  /** Keys of the services it requires (RIn). */
+  readonly requires: ReadonlyArray<string>;
+  /** Its error types (E), as TypeScript prints them. */
+  readonly errors: ReadonlyArray<string>;
+  /** Ids of the layers it is built from. */
+  readonly uses: ReadonlyArray<string>;
 }
 
 export interface ArchitectureStats {
   readonly services: number;
   readonly methods: number;
   readonly programs: number;
-  readonly useCases: number;
-  readonly useCaseCalls: number;
-  readonly serviceDependencies: number;
-  readonly methodCalls: number;
+  readonly layers: number;
+  readonly calls: number;
 }
 
 export interface ArchitectureGraph {
+  readonly version: 2;
   readonly generatedAt: string;
   readonly services: ReadonlyArray<ArchitectureService>;
-  readonly useCases: ReadonlyArray<ArchitectureUseCase>;
-  /** Every known span name, sorted by span name. The dashboard matches runtime spans here. */
   readonly programs: ReadonlyArray<ArchitectureProgram>;
-  readonly edges: ReadonlyArray<ArchitectureEdge>;
-  readonly layerRoots: ReadonlyArray<ArchitectureLayerRoot>;
+  readonly layers: ReadonlyArray<ArchitectureLayer>;
   readonly stats: ArchitectureStats;
 }

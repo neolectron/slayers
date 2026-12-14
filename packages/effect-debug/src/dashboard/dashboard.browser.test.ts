@@ -10,10 +10,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NodeHttpServer } from '@effect/platform-node';
-import { ConfigProvider, Data, Effect, Layer, ManagedRuntime } from 'effect';
+import { ConfigProvider, Context, Data, Effect, Fiber, Layer } from 'effect';
 import { HttpRouter, HttpServer, HttpServerResponse } from 'effect/http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { LiveTelemetryHttpLayer, LiveTelemetryLayer } from '../LiveTelemetry.ts';
+import * as Dashboard from '../Dashboard.ts';
+import * as ServiceMap from '../ServiceMap.ts';
 
 const chromeInstalled = spawnSync('google-chrome', ['--version']).status === 0;
 const packageDirectory = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -247,13 +248,24 @@ const withDevelopmentChecks = async (chrome: Chrome, pageUrl: string) => {
 class OrderNotFound extends Data.TaggedError('OrderNotFound') {}
 
 const checkPolicy = Effect.logDebug('checking').pipe(Effect.withSpan('Policy.order:read'));
-const findOrder = Effect.sleep('3 millis').pipe(
-  Effect.andThen(Effect.void.pipe(Effect.withSpan('kysely.execute', { kind: 'client' }))),
-  Effect.withSpan('OrderRepository.find'),
-);
+
+/** A real service: its layer builds before any request, so the dashboard knows it from the start. */
+class OrderRepository extends Context.Service<
+  OrderRepository,
+  { readonly find: Effect.Effect<void> }
+>()('test/OrderRepository') {
+  static readonly layer = Layer.succeed(OrderRepository)({
+    find: Effect.sleep('3 millis').pipe(
+      Effect.andThen(Effect.void.pipe(Effect.withSpan('kysely.execute', { kind: 'client' }))),
+      Effect.withSpan('OrderRepository.find'),
+    ),
+  });
+}
+
 const getOrder = Effect.gen(function* () {
+  const orders = yield* OrderRepository;
   yield* Effect.logInfo('loading order');
-  yield* Effect.all([checkPolicy, findOrder], { concurrency: 'unbounded' });
+  yield* Effect.all([checkPolicy, orders.find], { concurrency: 'unbounded' });
   yield* Effect.sleep('2 millis');
 }).pipe(Effect.withSpan('Orders.get'));
 
@@ -267,27 +279,39 @@ const Routes = Layer.mergeAll(
       Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 500 })),
     ),
   ),
-  LiveTelemetryHttpLayer,
 );
 
-// The dashboard does not look at NODE_ENV: it is served the same in production.
-const Production = ConfigProvider.layer(ConfigProvider.fromUnknown({ NODE_ENV: 'production' }));
+// The dashboard does not look at NODE_ENV: it is served the same in production. Port 0: any free
+// port for the debug server.
+const Production = ConfigProvider.layer(
+  ConfigProvider.fromUnknown({ NODE_ENV: 'production', EFFECT_DEBUG_PORT: '0' }),
+);
 
+/** The app as a user writes it: launched, the dashboard provided, under `ServiceMap.observe`. */
 const startServer = async () => {
-  const runtime = ManagedRuntime.make(
-    HttpRouter.serve(Routes, { disableLogger: true }).pipe(
-      Layer.provide(LiveTelemetryLayer),
-      Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
-      Layer.provide(Production),
-    ),
+  const ready = Promise.withResolvers<{ readonly url: string; readonly dashboard: string }>();
+  const App = HttpRouter.serve(Routes, { disableLogger: true }).pipe(
+    Layer.provide(OrderRepository.layer),
+    Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
   );
-  const address = await runtime.runPromise(
+  const Ready = Layer.effectDiscard(
     Effect.gen(function* () {
-      return (yield* HttpServer.HttpServer).address;
+      const address = (yield* HttpServer.HttpServer).address;
+      if (!('port' in address)) return yield* Effect.die('Expected an internet address');
+      ready.resolve({
+        url: `http://127.0.0.1:${address.port}`,
+        dashboard: (yield* Dashboard.Server).url,
+      });
     }),
   );
-  if (!('port' in address)) throw new Error('Expected an internet address');
-  return { url: `http://127.0.0.1:${address.port}`, dispose: () => runtime.dispose() };
+  const fiber = Layer.launch(Ready.pipe(Layer.provideMerge(App))).pipe(
+    Effect.provide(Dashboard.layer),
+    ServiceMap.observe,
+    Effect.provide(Production),
+    Effect.runFork,
+  );
+  fiber.addObserver((exit) => ready.reject(new Error(`The app stopped: ${String(exit)}`)));
+  return { ...(await ready.promise), dispose: () => Effect.runPromise(Fiber.interrupt(fiber)) };
 };
 
 describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
@@ -305,7 +329,7 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
   });
 
   it('replays a trace over its service graph, answers the keyboard and remembers hidden nodes', async () => {
-    const dashboard = `${server.url}/_debug/telemetry`;
+    const dashboard = `${server.dashboard}/`;
     await withDevelopmentChecks(chrome, dashboard);
 
     // Before any traffic: empty states, and effect/ui's development checks on.
@@ -323,6 +347,18 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     expect(await chrome.evaluate(`document.body.textContent.includes('Waiting for spans')`)).toBe(
       true,
     );
+    // Before any span, the eye shows the service whose layer was built at startup.
+    await chrome.click('button[aria-label="Reveal every node discovered so far"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-node-id="service:test/OrderRepository"][data-dormant]')`,
+    );
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('[data-node-id]')].map((n) => n.dataset.nodeId + ' ' + n.closest('[data-lane-group]').dataset.laneGroup)`,
+      ),
+    ).toEqual(['service:test/OrderRepository OrderRepository']);
+    await chrome.click('button[aria-label="Show only the nodes of this trace"]');
+    await chrome.waitFor(`!document.querySelector('[data-node-id]')`);
 
     // Traces appear as they complete, newest first. The first one shows at its end; each newer
     // one plays on its own.
@@ -359,11 +395,12 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
         `Object.fromEntries([...document.querySelectorAll('[data-lane-group]')].map((lane) => [lane.dataset.laneGroup, [...lane.querySelectorAll('[data-node-id]')].map((n) => n.dataset.nodeId)]))`,
       ),
     ).toEqual({
-      http: ['program:GET /orders/:id'],
-      service: ['runtime:Orders'],
-      authorization: ['runtime:Policy'],
-      repository: ['runtime:OrderRepository'],
-      infrastructure: ['runtime:kysely'],
+      // Lanes are the span names' dot paths; the server span, the HTTP handlers.
+      Handlers: ['program:GET /orders/:id'],
+      Orders: ['runtime:Orders'],
+      Policy: ['runtime:Policy'],
+      OrderRepository: ['service:test/OrderRepository'],
+      kysely: ['runtime:kysely'],
     });
     await chrome.waitFor(`document.querySelectorAll('g[data-edge-from]').length === 4`);
     expect(
@@ -372,9 +409,10 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
       ),
     ).toEqual([
       'program:GET /orders/:id -> runtime:Orders true',
-      'runtime:OrderRepository -> runtime:kysely true',
-      'runtime:Orders -> runtime:OrderRepository true',
       'runtime:Orders -> runtime:Policy true',
+      // The span `OrderRepository.find` joined the service its layer built.
+      'runtime:Orders -> service:test/OrderRepository true',
+      'service:test/OrderRepository -> runtime:kysely true',
     ]);
     // The replay runs: a span runs, then every span and node ends successful.
     await chrome.waitFor(`document.querySelector('[data-span-replay-status="running"]')`);
@@ -480,8 +518,8 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
       let previous = '';
       for (let attempt = 0; attempt < 50; attempt++) {
         const centers = await Promise.all([
-          chrome.center('[data-lane-handle="http"]'),
-          chrome.center('[data-lane-group="authorization"] .lane-header'),
+          chrome.center('[data-lane-handle="Handlers"]'),
+          chrome.center('[data-lane-group="Policy"] .lane-header'),
         ]);
         const key = JSON.stringify(centers);
         if (key === previous) return centers;
@@ -500,7 +538,7 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
         await chrome.mouse('mousePressed', handle.x, handle.y);
         const held = await chrome
           .waitFor(
-            `document.querySelector('[data-lane-handle="http"]')?.getAttribute('aria-pressed') === 'true'`,
+            `document.querySelector('[data-lane-handle="Handlers"]')?.getAttribute('aria-pressed') === 'true'`,
             1500,
           )
           .catch(() => false);
@@ -517,12 +555,12 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     await sleep(30);
     await chrome.mouse('mouseReleased', target.x, handle.y, 0);
     await chrome.waitFor(
-      `[...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup).indexOf('http') > 0`,
+      `[...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup).indexOf('Handlers') > 0`,
     );
     const stored = await chrome.evaluate<string>(
       `localStorage.getItem('slayers-effect-debug:lane-order')`,
     );
-    expect(JSON.parse(stored).indexOf('http')).toBeGreaterThan(0);
+    expect(JSON.parse(stored).indexOf('Handlers')).toBeGreaterThan(0);
     await chrome.send('Emulation.setCPUThrottlingRate', { rate: 1 });
 
     // Reduced motion: a replay jumps to its end, and nothing shakes.
@@ -537,6 +575,83 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     await chrome.waitFor(`document.querySelector('[data-replay-mode="replay.complete"]')`, 1000);
     expect(await chrome.evaluate(`document.querySelectorAll('[data-shaking]').length`)).toBe(0);
 
+    // The eye reveals every node discovered so far: `GET /boom` ran in another trace, so its
+    // handler shows faint under this trace, joined to Orders by the call seen then.
+    const lanes = `Object.fromEntries([...document.querySelectorAll('[data-lane-group]')].map((lane) => [lane.dataset.laneGroup, [...lane.querySelectorAll('[data-node-id]')].map((n) => n.dataset.nodeId)]))`;
+    await chrome.click('button[aria-label="Reveal every node discovered so far"]');
+    await chrome.waitFor(`document.querySelectorAll('[data-node-id]').length === 6`);
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('[data-dormant]')].map((n) => n.dataset.nodeId)`,
+      ),
+    ).toEqual(['program:GET /boom']);
+    expect(await chrome.evaluate(lanes)).toMatchObject({
+      Handlers: ['program:GET /orders/:id', 'program:GET /boom'],
+    });
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('[data-node-id="runtime:Orders"] [data-span-name]')].map((b) => b.textContent)`,
+      ),
+    ).toEqual(['boom()', 'get()']);
+    await chrome.waitFor(
+      `document.querySelector('g.edge.dormant[data-edge-from="program:GET /boom"][data-edge-to="runtime:Orders"]')`,
+    );
+    expect(await chrome.evaluate(`localStorage.getItem('slayers-effect-debug:reveal-all')`)).toBe(
+      'true',
+    );
+
+    // Columns: a custom column gathers the spans matching its pattern, from anywhere.
+    await chrome.click('button[aria-label="Group nodes into columns"]');
+    await chrome.waitFor(`document.querySelector('#grouping-menu:popover-open')`);
+    await chrome.click('[data-add-group-rule]');
+    await chrome.click('[data-group-rule-lane="0"]');
+    await chrome.send('Input.insertText', { text: 'Data' });
+    await chrome.click('[data-group-rule-pattern="0"]');
+    await chrome.send('Input.insertText', { text: '*Repository.*' });
+    await chrome.click('[data-add-group-rule]');
+    await chrome.click('[data-group-rule-lane="1"]');
+    await chrome.send('Input.insertText', { text: 'Data' });
+    await chrome.click('[data-group-rule-pattern="1"]');
+    await chrome.send('Input.insertText', { text: 'KYSELY.*' });
+    await chrome.waitFor(
+      `document.querySelectorAll('[data-lane-group="Data"] [data-node-id]').length === 2`,
+    );
+    // Typing keeps the focus and every typed character in its field.
+    expect(
+      await chrome.evaluate(
+        `[document.activeElement?.dataset.groupRulePattern, document.querySelector('[data-group-rule-pattern="0"]').value]`,
+      ),
+    ).toEqual(['1', '*Repository.*']);
+    expect(
+      JSON.parse(
+        await chrome.evaluate<string>(`localStorage.getItem('slayers-effect-debug:grouping')`),
+      ),
+    ).toEqual({
+      depth: 1,
+      rules: [
+        { lane: 'Data', pattern: '*Repository.*' },
+        { lane: 'Data', pattern: 'KYSELY.*' },
+      ],
+    });
+    await chrome.press('Escape');
+
+    // A reload keeps the columns and the reveal; the eye then shows only the trace again.
+    await chrome.goto(dashboard);
+    await chrome.click('[data-trace-id]:nth-child(3)');
+    await chrome.hover('[data-trace-title]');
+    await chrome.waitFor(
+      `document.querySelector('[data-trace-title]').textContent === 'GET /orders/1'`,
+    );
+    await chrome.waitFor(`document.querySelectorAll('[data-node-id]').length === 6`);
+    expect(await chrome.evaluate(lanes)).toMatchObject({
+      Data: ['service:test/OrderRepository', 'runtime:kysely'],
+    });
+    await chrome.click('button[aria-label="Show only the nodes of this trace"]');
+    await chrome.waitFor(`document.querySelectorAll('[data-node-id]').length === 5`);
+    expect(
+      await chrome.evaluate(`document.querySelectorAll('[data-dormant], g.edge.dormant').length`),
+    ).toBe(0);
+
     expect(chrome.errors).toEqual([]);
     expect(mountedInMs).toBeLessThan(5000);
   }, 60_000);
@@ -547,25 +662,27 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
 const consumerServer = `
 import { createServer } from 'node:http';
 import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
-import { LiveTelemetry } from '@slayers/effect-debug';
+import { Dashboard, ServiceMap } from '@slayers/effect-debug';
 import { Effect, Layer } from 'effect';
 import { HttpRouter, HttpServer, HttpServerResponse } from 'effect/http';
 
-const Routes = Layer.mergeAll(
-  HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi')).pipe(Effect.withSpan('Hello.say'))),
-  LiveTelemetry.LiveTelemetryHttpLayer,
+const Routes = HttpRouter.add(
+  'GET',
+  '/hello',
+  Effect.succeed(HttpServerResponse.text('hi')).pipe(Effect.withSpan('Hello.say')),
 );
 const Main = Layer.effectDiscard(
   Effect.gen(function* () {
     const server = yield* HttpServer.HttpServer;
-    console.log('PORT=' + server.address.port);
+    console.log('PORT=' + server.address.port + ' DEBUG=' + (yield* Dashboard.Server).url);
   }),
 );
 HttpRouter.serve(Routes).pipe(
   Layer.merge(Main),
-  Layer.provide(LiveTelemetry.LiveTelemetryLayer),
   Layer.provideMerge(NodeHttpServer.layer(createServer, { port: 0, host: '127.0.0.1' })),
   Layer.launch,
+  Effect.provide(Dashboard.layer),
+  ServiceMap.observe,
   NodeRuntime.runMain,
 );
 `;
@@ -573,7 +690,9 @@ HttpRouter.serve(Routes).pipe(
 describe('the packed package', () => {
   let consumer: string;
   let child: ChildProcess | undefined;
+  /** The dashboard's own server, and the app's. */
   let url: string;
+  let appUrl: string;
 
   beforeAll(async () => {
     // What `npm publish` would ship: built, packed, unpacked next to its peer dependency.
@@ -597,21 +716,24 @@ describe('the packed package', () => {
     writeFileSync(join(consumer, 'server.js'), consumerServer);
     child = spawn('node', ['server.js'], {
       cwd: consumer,
-      env: { ...process.env, NODE_ENV: 'production' },
+      env: { ...process.env, NODE_ENV: 'production', EFFECT_DEBUG_PORT: '0' },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     url = await new Promise<string>((resolve, reject) => {
       let output = '';
       child?.stdout?.on('data', (chunk: Buffer) => {
         output += chunk.toString();
-        const port = /PORT=(\d+)/.exec(output)?.[1];
-        if (port !== undefined) resolve(`http://127.0.0.1:${port}`);
+        const found = /PORT=(\d+) DEBUG=(\S+)/.exec(output);
+        if (found?.[1] !== undefined && found[2] !== undefined) {
+          appUrl = `http://127.0.0.1:${found[1]}`;
+          resolve(found[2]);
+        }
       });
       child?.on('exit', (code) => reject(new Error(`The consumer server exited with ${code}`)));
     });
     // The port is known before the router serves: wait for it.
     for (let attempt = 0; attempt < 100; attempt++) {
-      if ((await fetch(`${url}/_debug/telemetry`)).status === 200) break;
+      if ((await fetch(`${url}/`)).status === 200) break;
       await sleep(50);
     }
   }, 120_000);
@@ -622,28 +744,28 @@ describe('the packed package', () => {
   });
 
   it('serves the dashboard from dist: JavaScript only, every module it preloads, its styles', async () => {
-    const page = await (await fetch(`${url}/_debug/telemetry`)).text();
+    const page = await (await fetch(`${url}/`)).text();
     const preloads = [...page.matchAll(/rel="modulepreload" href="([^"]+)"/g)].map(
       (match) => match[1],
     );
     const app = preloads.filter((href) => href?.includes('/app/'));
     expect(app.length).toBeGreaterThan(5);
     expect(app.every((href) => href?.endsWith('.js'))).toBe(true);
-    for (const href of [...preloads, '/_debug/telemetry/app/styles.css']) {
+    for (const href of [...preloads, '/app/styles.css']) {
       const response = await fetch(url + href);
       expect(response.status, href).toBe(200);
     }
-    const main = await (await fetch(`${url}/_debug/telemetry/app/main.js`)).text();
+    const main = await (await fetch(`${url}/app/main.js`)).text();
     expect(main).toContain(`from './Dashboard.js'`);
   });
 
   it.skipIf(!chromeInstalled)(
     'mounts the dashboard from dist in Chrome',
     async () => {
-      await fetch(`${url}/hello`);
+      await fetch(`${appUrl}/hello`);
       const chrome = await launchChrome();
       try {
-        await chrome.goto(`${url}/_debug/telemetry`);
+        await chrome.goto(`${url}/`);
         await chrome.waitFor(`document.querySelector('[data-trace-id]')`);
         await chrome.waitFor(`document.querySelector('[data-node-id="runtime:Hello"]')`);
         expect(chrome.errors).toEqual([]);

@@ -1,5 +1,4 @@
 export type * from './ArchitectureGraph.ts';
-export { defaultConventions, type Conventions } from './analyze.ts';
 export {
   createGenerator,
   defaultExclude,

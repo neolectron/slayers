@@ -1,4 +1,5 @@
 import { Context, Data, type Effect } from 'effect';
+import type { LayerBuild } from '../ServiceMap.ts';
 
 export interface LiveTelemetryLog {
   readonly id: string;
@@ -80,7 +81,8 @@ export interface LiveTelemetryCall {
   readonly calls: number;
 }
 
-export interface LiveTelemetrySnapshot {
+/** What a `TelemetryStore` keeps and answers. */
+export interface StoredSnapshot {
   readonly generatedAt: string;
   readonly activeTraces: ReadonlyArray<LiveTelemetryTrace>;
   readonly completedTraces: ReadonlyArray<LiveTelemetryTrace>;
@@ -88,6 +90,12 @@ export interface LiveTelemetrySnapshot {
   readonly calls: ReadonlyArray<LiveTelemetryCall>;
   /** The most recent logs, oldest first, those written outside any span included. */
   readonly logs: ReadonlyArray<LiveTelemetryLogRecord>;
+}
+
+/** What the dashboard and the MCP server read: the store's data and the layers built. */
+export interface LiveTelemetrySnapshot extends StoredSnapshot {
+  /** The layers built under `ServiceMap.observe`, none without it. */
+  readonly layers: ReadonlyArray<LayerBuild>;
 }
 
 /** A telemetry store could not answer, such as a database that is down. */

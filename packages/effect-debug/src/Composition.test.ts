@@ -1,14 +1,14 @@
-import { NodeServices } from '@effect/platform-node';
 import { ConfigProvider, Effect, Layer, Tracer } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LiveTelemetry, LiveTelemetryHttpLayer, LiveTelemetryLayer } from './LiveTelemetry.ts';
+import * as Dashboard from './Dashboard.ts';
+import { LiveTelemetry, LiveTelemetryLayer } from './LiveTelemetry.ts';
 import { makePrettyLoggerLayer, type PrettySpanLog } from './PrettyLogger.ts';
 import { makeDebugLayer } from './DebugLayer.ts';
 import * as TelemetryStore from './TelemetryStore.ts';
 
 const withoutDurations = (output: string) => output.replaceAll(/(?:\d+\.\d+|\d+)ms/g, '<duration>');
-const TestConfig = ConfigProvider.layer(ConfigProvider.fromUnknown({}));
+const TestConfig = ConfigProvider.layer(ConfigProvider.fromUnknown({ EFFECT_DEBUG_PORT: '0' }));
 
 const program = Effect.gen(function* () {
   yield* Effect.logInfo('outer');
@@ -56,37 +56,36 @@ describe.each([
   });
 });
 
-const runDashboardAndApp = async (config: Record<string, string>) => {
-  const written: Array<PrettySpanLog> = [];
-  const Config = ConfigProvider.layer(ConfigProvider.fromUnknown(config));
-  const pretty = makePrettyLoggerLayer((log) => written.push(log)).pipe(Layer.provide(Config));
-  const live = LiveTelemetryLayer.pipe(Layer.provide(Config));
-  const app = HttpRouter.toWebHandler(
-    Layer.mergeAll(
-      LiveTelemetryHttpLayer.pipe(Layer.provide([Config, NodeServices.layer])),
-      HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
-    ).pipe(Layer.provideMerge(live), Layer.provideMerge(pretty)),
-    { disableLogger: true },
-  );
-  try {
-    await app.handler(new Request('http://localhost/_debug/telemetry'));
-    await app.handler(new Request('http://localhost/_debug/telemetry/api/snapshot.json'));
-    await app.handler(new Request('http://localhost/hello'));
-  } finally {
-    await app.dispose();
-  }
-  return written.map((log) => withoutDurations(log.plainText));
-};
-
 describe('the dashboard', () => {
-  it('does not print its own polling requests in the terminal by default', async () => {
-    expect(await runDashboardAndApp({})).toEqual(['\n◆ ← GET /hello  ✓ <duration>']);
-  });
-
-  it('prints them when EFFECT_DEBUG_DASHBOARD_TRACES is true', async () => {
-    expect(await runDashboardAndApp({ EFFECT_DEBUG_DASHBOARD_TRACES: 'true' })).toEqual([
-      '\n◆ ← GET /_debug/telemetry  ✓ <duration>',
-      '\n◆ ← GET /_debug/telemetry/api/snapshot.json  ✓ <duration>',
+  it('never prints its own requests in the terminal, only the app ones', async () => {
+    const written: Array<PrettySpanLog> = [];
+    const Config = ConfigProvider.layer(ConfigProvider.fromUnknown({ EFFECT_DEBUG_PORT: '0' }));
+    const pretty = makePrettyLoggerLayer((log) => written.push(log)).pipe(Layer.provide(Config));
+    let url = '';
+    const app = HttpRouter.toWebHandler(
+      HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))).pipe(
+        Layer.provideMerge(
+          Layer.effectDiscard(
+            Effect.map(Effect.service(Dashboard.Server), (server) => {
+              url = server.url;
+            }),
+          ),
+        ),
+        Layer.provideMerge(Dashboard.layer.pipe(Layer.provide(Config))),
+        Layer.provideMerge(pretty),
+      ),
+      { disableLogger: true },
+    );
+    try {
+      await app.handler(new Request('http://localhost/hello'));
+      await fetch(`${url}/`);
+      await fetch(`${url}/api/snapshot.json`);
+      await app.handler(new Request('http://localhost/hello'));
+    } finally {
+      await app.dispose();
+    }
+    expect(written.map((log) => withoutDurations(log.plainText))).toEqual([
+      '\n◆ ← GET /hello  ✓ <duration>',
       '\n◆ ← GET /hello  ✓ <duration>',
     ]);
   });

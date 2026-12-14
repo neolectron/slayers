@@ -1,19 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
   type ArchitectureGraph,
+  type LayerBuild,
+  type StaticGraph,
+  type Grouping,
+  type RuntimeOperation,
   type TelemetrySpan,
   type TelemetryTrace,
+  assignLanes,
   buildArchitectureNodes,
+  buildDiscoveredNodeIds,
+  buildDormantEdges,
+  buildGraph,
   buildLaneNodes,
   buildNodeIdByProgramId,
   buildNodeStats,
   buildProgramBySpanName,
   buildReplayEdges,
   buildReplayTimelineMarkers,
-  buildRuntimeGraph,
+  buildServerSpanNames,
   buildTraceNodeIdBySpanId,
   buildTraceNodeRowsByGroup,
   buildTraceSpansById,
+  defaultGrouping,
   computeEdgeGeometry,
   computeVisibleLaneOrder,
   edgeGeometryBetween,
@@ -22,13 +31,15 @@ import {
   fitScale,
   formatDuration,
   getReplayFrameAt,
+  globMatches,
   graphLayoutKeyOf,
+  hydrateGrouping,
   hydrateHiddenNodes,
   hydrateLaneOrder,
   laneDragLayout,
   mergeTraces,
+  ownerPathOf,
   replayVisualDurationMs,
-  runtimeGroupOf,
   spanBarGeometry,
   spanDepth,
   timelineOf,
@@ -79,51 +90,98 @@ const orderTrace: TelemetryTrace = {
   ],
 };
 
-const staticGraph: ArchitectureGraph = {
+/** What `slayers-effect-graph` writes for the app of `orderTrace`. */
+const staticGraph: StaticGraph = {
   services: [
     {
-      id: 'OrderRepository',
+      key: 'app/OrderRepository',
       name: 'OrderRepository',
-      kind: 'repository',
-      domain: 'orders',
-      methods: [{ id: 'OrderRepository.find', name: 'find', spanName: 'OrderRepository.find' }],
+      requires: ['app/Database'],
+      methods: [
+        {
+          id: 'app/OrderRepository#find',
+          name: 'find',
+          spanName: 'OrderRepository.find',
+          calls: [],
+        },
+        // No span: no node of it, but its service still has one.
+        { id: 'app/OrderRepository#count', name: 'count', spanName: null, calls: [] },
+      ],
     },
-  ],
-  useCases: [
-    { id: 'usecase:Orders.get', name: 'getOrder', spanName: 'Orders.get', domain: 'orders' },
   ],
   programs: [
     {
-      id: 'usecase:Orders.get',
+      id: 'src/orders.ts#getOrder',
       name: 'getOrder',
       spanName: 'Orders.get',
-      domain: 'orders',
-      group: 'usecase',
-      owner: null,
-    },
-    {
-      id: 'OrderRepository.find',
-      name: 'find',
-      spanName: 'OrderRepository.find',
-      domain: 'orders',
-      group: 'repository',
-      owner: 'OrderRepository',
+      file: 'src/orders.ts',
+      calls: ['app/OrderRepository#find'],
     },
   ],
 };
 
-const derive = (graph: ArchitectureGraph, trace: TelemetryTrace) => {
+/** The graph from the spans alone. */
+const runtimeGraph = (operations: ReadonlyArray<RuntimeOperation>) =>
+  buildGraph(null, operations, []);
+
+const build = (
+  id: number,
+  provides: ReadonlyArray<string>,
+  requires: ReadonlyArray<string> = [],
+  parent: number | null = null,
+): LayerBuild => ({
+  id,
+  parent,
+  provides,
+  requires,
+  context: [],
+  startedAt: 0,
+  durationMs: 1,
+  status: 'success',
+});
+
+const operationsOf = (
+  entries: ReadonlyArray<readonly [string, string]>,
+): ReadonlyArray<RuntimeOperation> =>
+  entries.map(([name, kind]) => ({
+    name,
+    kind,
+    calls: 2,
+    failures: 1,
+    totalDurationMs: 10,
+    lastSeenAt: 0,
+  }));
+
+/** What the server saw running `orderTrace`. */
+const orderOperations = operationsOf([
+  ['GET /orders/:id', 'server'],
+  ['Orders.get', 'internal'],
+  ['Policy.order:list', 'internal'],
+  ['Policy.order:read', 'internal'],
+  ['OrderRepository.find', 'internal'],
+  ['kysely.execute', 'client'],
+]);
+
+const derive = (
+  graph: ArchitectureGraph,
+  trace: TelemetryTrace,
+  grouping: Grouping = { depth: 1, rules: [] },
+  operations: ReadonlyArray<RuntimeOperation> = [],
+) => {
   const nodes = buildArchitectureNodes(graph);
   const programBySpanName = buildProgramBySpanName(graph);
   const nodeOf = buildTraceNodeIdBySpanId(
     trace,
-    graph,
     programBySpanName,
     buildNodeIdByProgramId(nodes, programBySpanName),
   );
-  const laneNodes = buildLaneNodes(nodes, trace, nodeOf);
-  return { nodes, nodeOf, laneNodes, spansById: buildTraceSpansById(trace) };
+  const graphNodes = buildLaneNodes(nodes, trace, nodeOf);
+  const laneNodes = assignLanes(graphNodes, grouping, buildServerSpanNames(operations, trace));
+  return { nodes, nodeOf, graphNodes, laneNodes, spansById: buildTraceSpansById(trace) };
 };
+
+const lanesById = (laneNodes: ReadonlyArray<{ id: string; group: string }>) =>
+  Object.fromEntries(laneNodes.map((node) => [node.id, node.group]));
 
 describe('formatting', () => {
   it('formats durations like the original page', () => {
@@ -159,121 +217,324 @@ describe('the replay frame', () => {
 });
 
 describe('the static graph', () => {
-  it('maps spans to use case and service nodes, and the rest to fallback nodes', () => {
-    const { nodeOf, laneNodes } = derive(staticGraph, orderTrace);
+  it('maps spans to its programs and services by span name, and the rest to fallback nodes', () => {
+    const { nodeOf, laneNodes } = derive(buildGraph(staticGraph, [], []), orderTrace);
     expect(Object.fromEntries(nodeOf)).toEqual({
       http: 'telemetry:server:GET /orders/:id',
-      get: 'usecase:Orders.get',
+      get: 'src/orders.ts#getOrder',
       policy: 'telemetry:internal:Policy.order:list',
-      find: 'OrderRepository',
+      find: 'service:app/OrderRepository',
       sql: 'telemetry:client:kysely.execute',
       policy2: 'telemetry:internal:Policy.order:read',
     });
-    const groups = Object.fromEntries(laneNodes.map((node) => [node.id, node.group]));
-    expect(groups).toMatchObject({
-      'telemetry:server:GET /orders/:id': 'http',
-      'telemetry:internal:Policy.order:list': 'authorization',
-      'telemetry:client:kysely.execute': 'infrastructure',
+    // The lanes come from the span names, not from the class names of the static graph.
+    expect(lanesById(laneNodes)).toEqual({
+      'service:app/OrderRepository': 'OrderRepository',
+      'src/orders.ts#getOrder': 'Orders',
+      'telemetry:server:GET /orders/:id': 'Handlers',
+      'telemetry:internal:Policy.order:list': 'Policy',
+      'telemetry:internal:Policy.order:read': 'Policy',
+      'telemetry:client:kysely.execute': 'kysely',
     });
+  });
+
+  it('keeps its dependencies and calls as edges between nodes', () => {
+    const graph = buildGraph(staticGraph, [], []);
+    expect(graph.edges).toEqual([
+      { from: 'service:app/OrderRepository', to: 'service:app/Database' },
+      { from: 'src/orders.ts#getOrder', to: 'service:app/OrderRepository' },
+    ]);
+    expect(
+      graph.services.map((service) => [service.id, service.methods.map((m) => m.name)]),
+    ).toEqual([['service:app/OrderRepository', ['find']]]);
   });
 
   it('gives a program with a qualified span name one synthetic method', () => {
     const nodes = buildArchitectureNodes({
       services: [],
-      useCases: [],
       programs: [
         {
           id: 'program:Sack.carry',
           name: 'carry',
           spanName: 'Sack.carry',
           domain: 'demo',
-          group: 'other',
           owner: null,
         },
       ],
+      edges: [],
+      builtNodeIds: [],
     });
     expect(nodes).toEqual([
       {
         id: 'program:Sack.carry',
         name: 'Sack',
         domain: 'demo',
-        group: 'other',
         spanNames: ['Sack.carry'],
         methods: [{ id: 'program:Sack.carry', name: 'carry', spanName: 'Sack.carry' }],
       },
     ]);
   });
+
+  it('is completed with the operations it does not know', () => {
+    const graph = buildGraph(staticGraph, orderOperations, []);
+    const { nodeOf } = derive(graph, orderTrace, undefined, orderOperations);
+    expect(Object.fromEntries(nodeOf)).toEqual({
+      http: 'program:GET /orders/:id',
+      get: 'src/orders.ts#getOrder',
+      policy: 'runtime:Policy',
+      find: 'service:app/OrderRepository',
+      sql: 'runtime:kysely',
+      policy2: 'runtime:Policy',
+    });
+    expect(graph.services.map((service) => service.id)).toEqual([
+      'runtime:kysely',
+      'runtime:Policy',
+      'service:app/OrderRepository',
+    ]);
+  });
 });
 
 describe('the runtime graph', () => {
-  const operations = [
-    { name: 'GET /orders/:id', kind: 'server' },
-    { name: 'Orders.get', kind: 'internal' },
-    { name: 'Policy.order:list', kind: 'internal' },
-    { name: 'Policy.order:read', kind: 'internal' },
-    { name: 'OrderRepository.find', kind: 'internal' },
-    { name: 'kysely.execute', kind: 'client' },
-  ].map((operation) => ({
-    ...operation,
-    calls: 2,
-    failures: 1,
-    totalDurationMs: 10,
-    lastSeenAt: 0,
-  }));
-
-  it('guesses the lane of a span from its name and kind', () => {
-    expect(
-      [
-        ['GET /x', 'server'],
-        ['http.client GET', 'internal'],
-        ['Policy.order:read', 'internal'],
-        ['kysely.execute', 'client'],
-        ['Stripe.charge', 'client'],
-        ['Orders.get', 'internal'],
-        ['OrderRepository.find', 'internal'],
-        ['MailAdapter.send', 'internal'],
-        ['loadEverything', 'internal'],
-      ].map(([name, kind]) => runtimeGroupOf(name!, kind!)),
-    ).toEqual([
-      'http',
-      'http',
-      'authorization',
-      'infrastructure',
-      'adapter',
-      'service',
-      'repository',
-      'adapter',
-      'other',
-    ]);
-  });
-
-  it('groups `Owner.method` operations into one node per owner, in its lane', () => {
-    const graph = buildRuntimeGraph(operations);
-    const { nodeOf, laneNodes } = derive(graph, orderTrace);
+  it('groups `Owner.method` operations into one node per owner, in its dot path lane', () => {
+    const graph = runtimeGraph(orderOperations);
+    const { nodeOf, laneNodes } = derive(graph, orderTrace, undefined, orderOperations);
     const node = (id: string) => laneNodes.find((candidate) => candidate.id === id);
     expect(nodeOf.get('policy')).toBe('runtime:Policy');
     expect(nodeOf.get('policy2')).toBe('runtime:Policy');
     expect(node('runtime:Policy')).toMatchObject({
       name: 'Policy',
-      group: 'authorization',
+      group: 'Policy',
       methods: [{ name: 'order:list' }, { name: 'order:read' }],
     });
-    expect(node('runtime:Orders')).toMatchObject({ group: 'service' });
-    expect(node('runtime:OrderRepository')).toMatchObject({ group: 'repository' });
-    expect(node('runtime:kysely')).toMatchObject({ group: 'infrastructure' });
     // The server span named `GET` maps to its route's operation, not to a node of every `GET`.
     expect(nodeOf.get('http')).toBe('program:GET /orders/:id');
-    expect(node('program:GET /orders/:id')).toMatchObject({ group: 'http' });
-    expect(buildNodeStats(laneNodes, operations).get('runtime:Policy')).toEqual({
+    expect(lanesById(laneNodes)).toEqual({
+      'program:GET /orders/:id': 'Handlers',
+      'runtime:kysely': 'kysely',
+      'runtime:OrderRepository': 'OrderRepository',
+      'runtime:Orders': 'Orders',
+      'runtime:Policy': 'Policy',
+    });
+    expect(buildNodeStats(laneNodes, orderOperations).get('runtime:Policy')).toEqual({
       calls: 4,
       failures: 2,
       totalDurationMs: 20,
     });
   });
+
+  it('never splits a server span, even one with a dot', () => {
+    const graph = runtimeGraph(operationsOf([['GET /v1.2/orders', 'server']]));
+    expect(graph.services).toEqual([]);
+    expect(graph.programs.map((program) => program.id)).toEqual(['program:GET /v1.2/orders']);
+  });
+});
+
+describe('the layers built', () => {
+  const layers = [
+    build(1, ['app/Database', 'app/OrderRepository']),
+    build(2, ['app/Database'], [], 1),
+    build(3, ['app/OrderRepository'], ['app/Database'], 1),
+  ];
+
+  it('give a node to each service, before any span, joined by what each build read', () => {
+    const graph = buildGraph(null, [], layers);
+    expect(graph.services.map(({ id, name, domain }) => [id, name, domain])).toEqual([
+      ['service:app/Database', 'Database', 'app/Database'],
+      ['service:app/OrderRepository', 'OrderRepository', 'app/OrderRepository'],
+    ]);
+    expect(graph.builtNodeIds.toSorted()).toEqual([
+      'service:app/Database',
+      'service:app/OrderRepository',
+    ]);
+    expect(graph.edges).toEqual([
+      { from: 'service:app/OrderRepository', to: 'service:app/Database' },
+    ]);
+    // Without a span yet, a service is the path of its name.
+    expect(
+      lanesById(assignLanes(buildArchitectureNodes(graph), defaultGrouping, new Set())),
+    ).toEqual({
+      'service:app/Database': 'Database',
+      'service:app/OrderRepository': 'OrderRepository',
+    });
+  });
+
+  it('take the spans of the service they name: `OrderRepository.find` is a method of app/OrderRepository', () => {
+    const graph = buildGraph(null, orderOperations, layers);
+    const { nodeOf } = derive(graph, orderTrace, undefined, orderOperations);
+    expect(nodeOf.get('find')).toBe('service:app/OrderRepository');
+    expect(
+      graph.services.find((service) => service.id === 'service:app/OrderRepository'),
+    ).toMatchObject({
+      methods: [{ name: 'find', spanName: 'OrderRepository.find' }],
+    });
+  });
+
+  it('know a service no build provides, from the context of the builds that get it', () => {
+    const graph = buildGraph(null, [], [{ ...build(1, []), context: ['app/Clock'] }]);
+    expect(graph.builtNodeIds).toEqual(['service:app/Clock']);
+  });
+
+  it('match the static graph by key: one node per service', () => {
+    const graph = buildGraph(staticGraph, [], layers);
+    expect(graph.services.map((service) => [service.id, service.name])).toEqual([
+      ['service:app/Database', 'Database'],
+      ['service:app/OrderRepository', 'OrderRepository'],
+    ]);
+  });
+});
+
+describe('grouping', () => {
+  const operations = operationsOf([
+    ['GET /orders', 'server'],
+    ['app.orders.repo.find', 'internal'],
+    ['app.orders.repo.save', 'internal'],
+    ['app.orders.get', 'internal'],
+    ['app.billing.charge', 'internal'],
+    ['checkout', 'internal'],
+    ['kysely.execute', 'client'],
+  ]);
+  const graph = runtimeGraph(operations);
+  const nodes = buildArchitectureNodes(graph);
+  const servers = buildServerSpanNames(operations, null);
+  const lanes = (grouping: Grouping) => lanesById(assignLanes(nodes, grouping, servers));
+
+  it('splits a span name by dot: the owner path, without the method', () => {
+    expect(ownerPathOf('app.orders.repo.find')).toEqual(['app', 'orders', 'repo']);
+    expect(ownerPathOf('Orders.get')).toEqual(['Orders']);
+    expect(ownerPathOf('checkout')).toEqual([]);
+  });
+
+  it('puts each node in the first segments of its dot path, as deep as asked', () => {
+    expect(lanes({ depth: 1, rules: [] })).toEqual({
+      'program:GET /orders': 'Handlers',
+      'runtime:app.billing': 'app',
+      'runtime:app.orders': 'app',
+      'runtime:app.orders.repo': 'app',
+      'program:checkout': 'Top level',
+      'runtime:kysely': 'kysely',
+    });
+    expect(lanes({ depth: 2, rules: [] })).toMatchObject({
+      'runtime:app.billing': 'app.billing',
+      'runtime:app.orders': 'app.orders',
+      'runtime:app.orders.repo': 'app.orders',
+    });
+    expect(lanes({ depth: 3, rules: [] })).toMatchObject({
+      'runtime:app.orders': 'app.orders',
+      'runtime:app.orders.repo': 'app.orders.repo',
+    });
+  });
+
+  it('lets a rule gather nodes from anywhere, the first matching rule winning', () => {
+    expect(
+      lanes({
+        depth: 2,
+        rules: [
+          { lane: 'Persistence', pattern: '*.repo.*' },
+          { lane: 'Persistence', pattern: 'kysely.*' },
+          { lane: 'Everything app', pattern: 'app.*' },
+          { lane: 'Ignored', pattern: '   ' },
+          { lane: '', pattern: 'CHECKOUT' },
+        ],
+      }),
+    ).toEqual({
+      'program:GET /orders': 'Handlers',
+      'runtime:app.billing': 'Everything app',
+      'runtime:app.orders': 'Everything app',
+      'runtime:app.orders.repo': 'Persistence',
+      // A rule without a name is named after its pattern; patterns ignore case.
+      'program:checkout': 'CHECKOUT',
+      'runtime:kysely': 'Persistence',
+    });
+  });
+
+  it('matches globs on the whole name, case-insensitively, escaping the rest', () => {
+    expect(globMatches('*Repository.*', 'OrderRepository.find')).toBe(true);
+    expect(globMatches('*Repository.*', 'OrderRepository')).toBe(false);
+    expect(globMatches('policy.*', 'Policy.order:read')).toBe(true);
+    expect(globMatches('a.b', 'axb')).toBe(false);
+    expect(globMatches('(x)', '(x)')).toBe(true);
+  });
+
+  it('knows a handler from the kind of its span, not from its name', () => {
+    const trace: TelemetryTrace = {
+      ...orderTrace,
+      spans: [
+        span('h', 'POST', 0, 10, undefined, {
+          kind: 'server',
+          attributes: { 'http.route': '/pay' },
+        }),
+      ],
+    };
+    expect([...buildServerSpanNames([], trace)]).toEqual(['POST', 'POST /pay']);
+  });
+});
+
+describe('discovery', () => {
+  it('reveals every node owning a span seen, and every service seen built', () => {
+    const graph = buildGraph(staticGraph, orderOperations.slice(0, 3), []);
+    const nodes = buildArchitectureNodes(graph);
+    // The static OrderRepository never ran: it stays hidden until a span of it arrives…
+    expect([...buildDiscoveredNodeIds(nodes, orderOperations.slice(0, 3), [])].toSorted()).toEqual([
+      'program:GET /orders/:id',
+      'runtime:Policy',
+      'src/orders.ts#getOrder',
+    ]);
+    expect(
+      buildDiscoveredNodeIds(nodes, orderOperations, []).has('service:app/OrderRepository'),
+    ).toBe(true);
+    // …or until its layer is built.
+    expect(
+      buildDiscoveredNodeIds(nodes, [], ['service:app/OrderRepository']).has(
+        'service:app/OrderRepository',
+      ),
+    ).toBe(true);
+  });
+
+  it('joins the discovered nodes with the calls seen, but those the trace already draws', () => {
+    const nodes = buildArchitectureNodes(runtimeGraph(orderOperations));
+    const calls = [
+      { from: 'GET /orders/:id', to: 'Orders.get', calls: 3 },
+      { from: 'Orders.get', to: 'Policy.order:list', calls: 3 },
+      { from: 'Orders.get', to: 'Policy.order:read', calls: 1 },
+      { from: 'Policy.order:list', to: 'Policy.order:read', calls: 1 },
+      { from: 'Orders.get', to: 'unknown.op', calls: 1 },
+    ];
+    const traceEdge = {
+      id: 'x',
+      from: 'program:GET /orders/:id',
+      to: 'runtime:Orders',
+      sourceSpanId: 'http',
+      playbackStartMs: 0,
+      playbackEndMs: 10,
+    };
+    expect(
+      buildDormantEdges(nodes, calls, [traceEdge]).map((edge) => [
+        edge.from,
+        edge.to,
+        edge.dormant,
+      ]),
+    ).toEqual([['runtime:Orders', 'runtime:Policy', true]]);
+    // And the edges the graph knows (a dependency, a static call), once each.
+    expect(
+      buildDormantEdges(
+        nodes,
+        calls,
+        [traceEdge],
+        [
+          { from: 'runtime:Orders', to: 'runtime:Policy' },
+          { from: 'runtime:OrderRepository', to: 'runtime:kysely' },
+        ],
+      ).map((edge) => [edge.from, edge.to]),
+    ).toEqual([
+      ['runtime:Orders', 'runtime:Policy'],
+      ['runtime:OrderRepository', 'runtime:kysely'],
+    ]);
+  });
 });
 
 describe('edges, lanes and rows', () => {
-  const { laneNodes, nodeOf, spansById } = derive(buildRuntimeGraph([]), orderTrace);
+  const { laneNodes, nodeOf, spansById } = derive(runtimeGraph([]), orderTrace);
+  const traceNodeIds = new Set(nodeOf.values());
 
   it('draws one edge per call between different nodes, travelling after the previous sibling', () => {
     const edges = buildReplayEdges(orderTrace, nodeOf, spansById);
@@ -290,25 +551,19 @@ describe('edges, lanes and rows', () => {
   });
 
   it('orders the lanes by call depth, then puts parallel nodes on one row', () => {
-    const filtered = filterNodes(orderTrace, laneNodes, new Set(), new Set(nodeOf.values()), '');
-    const lanes = computeVisibleLaneOrder(
-      orderTrace,
-      filtered,
-      false,
-      ['usecase', 'service', 'repository', 'adapter', 'authorization', 'http', 'other'],
-      nodeOf,
-      spansById,
-    );
-    expect(lanes).toEqual(['http', 'service', 'repository', 'authorization', 'infrastructure']);
+    const filtered = filterNodes(laneNodes, new Set(), traceNodeIds, '');
+    const lanes = computeVisibleLaneOrder(orderTrace, filtered, false, [], nodeOf, spansById);
+    // Policy and OrderRepository both start at depth 2 and 20 ms: by name.
+    expect(lanes).toEqual(['Handlers', 'Orders', 'OrderRepository', 'Policy', 'kysely']);
     const rows = buildTraceNodeRowsByGroup(orderTrace, filtered, nodeOf, spansById, lanes);
     expect(graphLayoutKeyOf(lanes, rows)).toBe(
       [
-        'http:telemetry:server:GET /orders/:id',
-        'service:telemetry:internal:Orders.get',
-        'repository:telemetry:internal:OrderRepository.find',
+        'Handlers:telemetry:server:GET /orders/:id',
+        'Orders:telemetry:internal:Orders.get',
+        'OrderRepository:telemetry:internal:OrderRepository.find',
         // One after the other: two rows.
-        'authorization:telemetry:internal:Policy.order:list;telemetry:internal:Policy.order:read',
-        'infrastructure:telemetry:client:kysely.execute',
+        'Policy:telemetry:internal:Policy.order:list;telemetry:internal:Policy.order:read',
+        'kysely:telemetry:client:kysely.execute',
       ].join('|'),
     );
 
@@ -321,9 +576,11 @@ describe('edges, lanes and rows', () => {
         span('c', 'C.load', 50, 10, 'root'),
       ],
     };
-    const derived = derive(buildRuntimeGraph([]), parallel);
+    const derived = derive(runtimeGraph([]), parallel, {
+      depth: 1,
+      rules: [{ lane: 'All', pattern: '*' }],
+    });
     const parallelNodes = filterNodes(
-      parallel,
       derived.laneNodes,
       new Set(),
       new Set(derived.nodeOf.values()),
@@ -334,37 +591,61 @@ describe('edges, lanes and rows', () => {
       parallelNodes,
       derived.nodeOf,
       derived.spansById,
-      ['service'],
+      ['All'],
     );
-    expect(parallelRows.get('service')?.map((row) => row.map((node) => node.name))).toEqual([
+    expect(parallelRows.get('All')?.map((row) => row.map((node) => node.name))).toEqual([
       ['Root.run'],
       ['A.load', 'B.load'],
       ['C.load'],
     ]);
   });
 
-  it('follows a custom lane order, with groups it does not know last', () => {
-    const filtered = filterNodes(orderTrace, laneNodes, new Set(), new Set(nodeOf.values()), '');
+  it('follows a custom lane order, with lanes it does not know last, by name', () => {
+    const filtered = filterNodes(laneNodes, new Set(), traceNodeIds, '');
     expect(
       computeVisibleLaneOrder(
         orderTrace,
         filtered,
         true,
-        ['infrastructure', 'http', 'authorization'],
+        ['kysely', 'Handlers', 'Policy', 'Gone'],
         nodeOf,
         spansById,
       ),
-    ).toEqual(['infrastructure', 'http', 'authorization', 'service', 'repository']);
+    ).toEqual(['kysely', 'Handlers', 'Policy', 'OrderRepository', 'Orders']);
   });
 
-  it('filters out hidden nodes and keeps the ones matching the query', () => {
-    const traceNodeIds = new Set(nodeOf.values());
+  it('filters out hidden nodes and keeps the shown ones matching the query', () => {
     const hidden = new Set(['telemetry:client:kysely.execute']);
-    expect(filterNodes(orderTrace, laneNodes, hidden, traceNodeIds, '').length).toBe(5);
-    expect(
-      filterNodes(orderTrace, laneNodes, new Set(), traceNodeIds, ' ORDER:').map((n) => n.id),
-    ).toEqual(['telemetry:internal:Policy.order:list', 'telemetry:internal:Policy.order:read']);
-    expect(filterNodes(null, laneNodes, new Set(), traceNodeIds, '')).toEqual([]);
+    expect(filterNodes(laneNodes, hidden, traceNodeIds, '').length).toBe(5);
+    expect(filterNodes(laneNodes, new Set(), traceNodeIds, ' ORDER:').map((n) => n.id)).toEqual([
+      'telemetry:internal:Policy.order:list',
+      'telemetry:internal:Policy.order:read',
+    ]);
+    expect(filterNodes(laneNodes, new Set(), new Set(), '')).toEqual([]);
+  });
+
+  it('lays the revealed nodes out after the trace ones, one per row', () => {
+    const revealed = assignLanes(
+      [
+        ...laneNodes,
+        {
+          id: 'runtime:Orders',
+          name: 'Orders',
+          domain: 'runtime',
+          spanNames: ['Orders.list'],
+          methods: [],
+        },
+      ],
+      { depth: 1, rules: [] },
+      new Set(),
+    );
+    const shown = new Set([...traceNodeIds, 'runtime:Orders']);
+    const filtered = filterNodes(revealed, new Set(), shown, '');
+    const rows = buildTraceNodeRowsByGroup(orderTrace, filtered, nodeOf, spansById, ['Orders']);
+    expect(rows.get('Orders')?.map((row) => row.map((node) => node.id))).toEqual([
+      ['telemetry:internal:Orders.get'],
+      ['runtime:Orders'],
+    ]);
   });
 
   it('indents spans by depth, capped at 8', () => {
@@ -465,23 +746,26 @@ describe('edge geometry', () => {
 });
 
 describe('stored preferences', () => {
-  it('puts the stored lanes first, then the missing defaults', () => {
-    expect(hydrateLaneOrder('["http","nope","usecase"]')).toEqual({
-      laneOrder: [
-        'http',
-        'usecase',
-        'service',
-        'repository',
-        'adapter',
-        'authorization',
-        'context',
-        'infrastructure',
-        'other',
-      ],
+  it('reads the stored lane order, whatever the lanes are named', () => {
+    expect(hydrateLaneOrder('["Handlers", 3, "app.orders", "Handlers"]')).toEqual({
+      laneOrder: ['Handlers', 'app.orders'],
       isCustom: true,
     });
-    expect(hydrateLaneOrder(null).isCustom).toBe(false);
+    expect(hydrateLaneOrder(null)).toEqual({ laneOrder: [], isCustom: false });
     expect(hydrateLaneOrder('{').isCustom).toBe(false);
+  });
+
+  it('reads the grouping, keeping the valid rules and a depth from 1 to 4', () => {
+    expect(
+      hydrateGrouping(
+        JSON.stringify({
+          depth: 9,
+          rules: [{ lane: 'DB', pattern: 'kysely.*' }, { lane: 1 }, 'nope'],
+        }),
+      ),
+    ).toEqual({ depth: 4, rules: [{ lane: 'DB', pattern: 'kysely.*' }] });
+    expect(hydrateGrouping(null)).toEqual({ depth: 1, rules: [] });
+    expect(hydrateGrouping('{')).toEqual({ depth: 1, rules: [] });
   });
 
   it('reads hidden nodes, ignoring garbage', () => {

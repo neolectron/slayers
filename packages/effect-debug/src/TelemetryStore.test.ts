@@ -1,13 +1,8 @@
-import { NodeServices } from '@effect/platform-node';
-import { Effect, Layer, Logger } from 'effect';
+import { ConfigProvider, Effect, Layer, Logger } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
 import { describe, expect, it } from 'vitest';
-import {
-  LiveTelemetry,
-  LiveTelemetryHttpLayer,
-  LiveTelemetryLayer,
-  makeLiveTelemetryLayer,
-} from './LiveTelemetry.ts';
+import { LiveTelemetry, LiveTelemetryLayer, makeLiveTelemetryLayer } from './LiveTelemetry.ts';
+import * as Dashboard from './Dashboard.ts';
 import * as TelemetryStore from './TelemetryStore.ts';
 
 const program = Effect.gen(function* () {
@@ -57,7 +52,9 @@ describe('a custom TelemetryStore', () => {
       return yield* telemetry.snapshot;
     }).pipe(Effect.provide(LiveTelemetryLayer), Effect.runPromise);
 
-    const shape = (snapshot: TelemetryStore.TelemetryEntry[] | typeof fromMemory) =>
+    const shape = (
+      snapshot: TelemetryStore.TelemetryEntry[] | Omit<typeof fromMemory, 'layers'>,
+    ) =>
       'completedTraces' in snapshot
         ? {
             traces: snapshot.completedTraces.map((trace) => ({
@@ -78,20 +75,30 @@ describe('a custom TelemetryStore', () => {
       snapshot: Effect.fail(new TelemetryStore.TelemetryStoreError({ cause: 'database down' })),
       persistent: false,
     });
+    let url = '';
     const app = HttpRouter.toWebHandler(
-      Layer.mergeAll(
-        LiveTelemetryHttpLayer.pipe(Layer.provide(NodeServices.layer)),
-        HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))),
-      ).pipe(Layer.provideMerge(makeLiveTelemetryLayer(failing))),
+      HttpRouter.add('GET', '/hello', Effect.succeed(HttpServerResponse.text('hi'))).pipe(
+        Layer.provideMerge(
+          Layer.effectDiscard(
+            Effect.map(Effect.service(Dashboard.Server), (server) => {
+              url = server.url;
+            }),
+          ),
+        ),
+        Layer.provideMerge(
+          Dashboard.make(failing).pipe(
+            Layer.provide(
+              ConfigProvider.layer(ConfigProvider.fromUnknown({ EFFECT_DEBUG_PORT: '0' })),
+            ),
+          ),
+        ),
+      ),
       { disableLogger: true },
     );
     try {
       const hello = await app.handler(new Request('http://localhost/hello'));
       expect(await hello.text()).toBe('hi');
-      const data = await app.handler(
-        new Request('http://localhost/_debug/telemetry/api/snapshot.json'),
-      );
-      expect(data.status).toBe(503);
+      expect((await fetch(`${url}/api/snapshot.json`)).status).toBe(503);
     } finally {
       await app.dispose();
     }
@@ -142,20 +149,27 @@ describe('TelemetryStore.batched', () => {
     );
   });
 
-  it('drops what the dashboard discards before writing it', async () => {
+  it('drops what is discarded (a trace tail sampling drops) before writing it', async () => {
+    // Real entries: two runs of the program, captured.
+    const captured = arrayStore();
+    await Effect.all([program, program.pipe(Effect.withSpan('Other.run'))]).pipe(
+      Effect.provide(makeLiveTelemetryLayer(captured.layer)),
+      Effect.runPromise,
+    );
+    const dropped = captured.entries.find((entry) => entry.traceId !== undefined)?.traceId;
+    if (dropped === undefined) throw new Error('Expected entries');
+
     const { written, layer } = makeBatched({});
     await Effect.gen(function* () {
-      yield* Effect.annotateCurrentSpan('effect_debug.dashboard', true).pipe(
-        Effect.andThen(Effect.void.pipe(Effect.withSpan('child'))),
-        Effect.withSpan('GET /_debug/telemetry'),
-      );
-      yield* program;
-    }).pipe(Effect.provide(makeLiveTelemetryLayer(layer)), Effect.runPromise);
+      const store = yield* TelemetryStore.TelemetryStore;
+      for (const entry of captured.entries) store.record(entry);
+      store.record({ _tag: 'TraceDiscarded', at: 0, traceId: dropped });
+    }).pipe(Effect.provide(layer), Effect.runPromise);
 
     const names = written
       .flat()
       .flatMap((entry) => (entry._tag === 'SpanStarted' ? [entry.name] : []));
-    expect(names).toEqual(['Orders.get', 'Orders.load']);
+    expect(names).toEqual(['Other.run', 'Orders.get', 'Orders.load']);
   });
 
   it('drops past its capacity and logs how many; a failed write is logged, not thrown', async () => {

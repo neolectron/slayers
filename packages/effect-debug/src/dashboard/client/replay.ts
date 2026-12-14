@@ -6,12 +6,13 @@
  */
 import {
   type Arrival,
+  type Grouping,
   type ReplaySpanTiming,
   type SpanPlaybackState,
   type TelemetryTrace,
   arrayMove,
+  defaultGrouping,
   getReplayFrameAt,
-  groupOrder,
   timelineOf,
 } from './telemetry.ts';
 
@@ -50,6 +51,9 @@ export interface ReplayState {
   readonly hiddenNodeIds: ReadonlySet<string>;
   readonly laneOrder: ReadonlyArray<string>;
   readonly hasCustomLaneOrder: boolean;
+  readonly grouping: Grouping;
+  /** Every node discovered since the server started is on the graph, not only the trace's. */
+  readonly revealAll: boolean;
   readonly arrivedSpanIds: ReadonlySet<string>;
   readonly shakingNodeIds: ReadonlySet<string>;
   readonly shortcutsOpen: boolean;
@@ -89,6 +93,8 @@ export type ReplayEvent =
       readonly visibleLaneOrder: ReadonlyArray<string>;
     }
   | { readonly type: 'RESET_LANE_ORDER' }
+  | { readonly type: 'SET_GROUPING'; readonly grouping: Grouping }
+  | { readonly type: 'TOGGLE_REVEAL_ALL' }
   | { readonly type: 'TOGGLE_NODE_VISIBILITY'; readonly nodeId: string }
   | { readonly type: 'SHOW_ALL_NODES' }
   | {
@@ -102,7 +108,9 @@ export type ReplayEvent =
 /** What the original wrote to `localStorage` inside its actions. */
 export type ReplayEffect =
   | { readonly _tag: 'PersistHiddenNodes'; readonly nodeIds: ReadonlyArray<string> }
-  | { readonly _tag: 'PersistLaneOrder'; readonly laneOrder: ReadonlyArray<string> | null };
+  | { readonly _tag: 'PersistLaneOrder'; readonly laneOrder: ReadonlyArray<string> | null }
+  | { readonly _tag: 'PersistGrouping'; readonly grouping: Grouping | null }
+  | { readonly _tag: 'PersistRevealAll'; readonly revealAll: boolean };
 
 export interface Transition {
   readonly state: ReplayState;
@@ -113,6 +121,8 @@ export const initialReplayState = (preferences?: {
   readonly hiddenNodeIds: ReadonlySet<string>;
   readonly laneOrder: ReadonlyArray<string>;
   readonly hasCustomLaneOrder: boolean;
+  readonly grouping: Grouping;
+  readonly revealAll: boolean;
 }): ReplayState => ({
   mode: 'replay.paused',
   selectedTraceId: null,
@@ -136,8 +146,10 @@ export const initialReplayState = (preferences?: {
   fittedGraphKeys: new Set(),
   isGraphViewportManual: false,
   hiddenNodeIds: preferences?.hiddenNodeIds ?? new Set(),
-  laneOrder: preferences?.laneOrder ?? [...groupOrder],
+  laneOrder: preferences?.laneOrder ?? [],
   hasCustomLaneOrder: preferences?.hasCustomLaneOrder ?? false,
+  grouping: preferences?.grouping ?? defaultGrouping,
+  revealAll: preferences?.revealAll ?? false,
   arrivedSpanIds: new Set(),
   shakingNodeIds: new Set(),
   shortcutsOpen: false,
@@ -378,8 +390,21 @@ const transitionWithoutClock = (state: ReplayState, event: ReplayEvent): Transit
       return reorderLanes(state, event);
     case 'RESET_LANE_ORDER':
       return {
-        state: { ...state, laneOrder: [...groupOrder], hasCustomLaneOrder: false },
+        state: { ...state, laneOrder: [], hasCustomLaneOrder: false },
         effects: [{ _tag: 'PersistLaneOrder', laneOrder: null }],
+      };
+    case 'SET_GROUPING': {
+      const isDefault =
+        event.grouping.depth === defaultGrouping.depth && event.grouping.rules.length === 0;
+      return {
+        state: { ...state, grouping: event.grouping },
+        effects: [{ _tag: 'PersistGrouping', grouping: isDefault ? null : event.grouping }],
+      };
+    }
+    case 'TOGGLE_REVEAL_ALL':
+      return {
+        state: { ...state, revealAll: !state.revealAll },
+        effects: [{ _tag: 'PersistRevealAll', revealAll: !state.revealAll }],
       };
     case 'TOGGLE_NODE_VISIBILITY':
       return toggleNodeVisibility(state, event.nodeId);

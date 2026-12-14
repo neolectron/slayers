@@ -31,10 +31,6 @@ describe('KyselyTelemetryStore', () => {
         );
         // A log outside any span: an error printed in the console.
         yield* Effect.logError('worker lost its connection');
-        // The dashboard polling itself: discarded, never written.
-        yield* Effect.annotateCurrentSpan('effect_debug.dashboard', true).pipe(
-          Effect.withSpan('GET /_debug/telemetry'),
-        );
       }),
     );
 

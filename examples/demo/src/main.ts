@@ -4,8 +4,10 @@
  * - `@slayers/effect-kysely` runs the queries (an in-memory PGlite Postgres),
  * - `@slayers/policy` decides who may read which order,
  * - `@slayers/effect-debug` prints each request as a span tree, logs 5xx once, and serves the
- *   live telemetry dashboard at http://localhost:3000/_debug/telemetry. Its data is saved in a
- *   PGlite database (`KyselyTelemetryStore`), so it is still there after a restart.
+ *   live telemetry dashboard at http://localhost:4242 and its MCP server at
+ *   http://localhost:4242/mcp, on a port of their own. Its data is saved in a PGlite database
+ *   (`KyselyTelemetryStore`), so it is still there after a restart. `ServiceMap.observe` shows
+ *   the services as their layers build, before any request.
  *
  *   pnpm demo
  *   curl -H 'x-user: alice' localhost:3000/orders/1   # 200, alice owns it
@@ -17,7 +19,7 @@ import { createServer } from 'node:http';
 
 import { PGlite } from '@electric-sql/pglite';
 import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
-import { HttpLogger, LiveTelemetry, makeDebugLayer, PrettyLogger } from '@slayers/effect-debug';
+import { HttpLogger, makeDebugLayer, PrettyLogger, ServiceMap } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
 import * as TailSampling from '@slayers/tail-sampling';
@@ -139,7 +141,6 @@ const Routes = Layer.mergeAll(
     '/boom',
     Effect.die(new Error('the sack has a hole')).pipe(Effect.withSpan('Sack.carry')),
   ),
-  LiveTelemetry.LiveTelemetryHttpLayer,
 );
 
 // --- Server: HTTP only ------------------------------------------------------------------------
@@ -165,5 +166,7 @@ Layer.launch(HttpLive).pipe(
     DebugLayer.pipe(Layer.provideMerge(TailSampling.layer)),
     PrettyLogger.LogLevelLayer,
   ]),
+  // Last: it sees every layer built above, the database and the debug layers included.
+  ServiceMap.observe,
   NodeRuntime.runMain,
 );

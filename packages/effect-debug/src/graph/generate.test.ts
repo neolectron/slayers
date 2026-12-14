@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,227 +11,192 @@ const packageRoot = path.resolve(fileURLToPath(import.meta.url), '../../..');
 const fixture = path.join(packageRoot, 'test/graph-fixture');
 const project = path.join(fixture, 'tsconfig.json');
 
+/** A copy of the fixture, resolving `effect` like the original: the checker needs its types. */
+const copyFixture = (directory: string) => {
+  cpSync(path.join(fixture, 'src'), path.join(directory, 'src'), { recursive: true });
+  symlinkSync(path.join(packageRoot, 'node_modules'), path.join(directory, 'node_modules'));
+  writeFileSync(
+    path.join(directory, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        noEmit: true,
+        module: 'nodenext',
+        strict: true,
+        allowImportingTsExtensions: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+};
+
 describe('generate', () => {
   let graph: ArchitectureGraph;
   beforeAll(() => {
     graph = generate({ project });
   });
 
-  it('finds the services, their kind, key, domain and dependencies', () => {
+  it('finds the services by key, with what their layers require and which layers provide them', () => {
     expect(
-      graph.services.map(({ name, kind, key, domain, file, dependencies }) => ({
-        name,
-        kind,
+      graph.services.map(({ key, name, file, line, requires, layers }) => ({
         key,
-        domain,
+        name,
         file,
-        dependencies,
+        line,
+        requires,
+        layers,
       })),
     ).toEqual([
       {
-        name: 'BillingRepository',
-        kind: 'repository',
         key: 'fixture/BillingRepository',
-        domain: 'billing',
+        name: 'BillingRepository',
         file: 'src/billing/billing.repo.ts',
-        dependencies: [],
+        line: 9,
+        requires: [],
+        layers: ['BillingRepositoryLive'],
       },
       {
-        name: 'BillingService',
-        kind: 'service',
         key: 'fixture/BillingService',
-        domain: 'billing',
+        name: 'BillingService',
         file: 'src/billing/billing.service.ts',
-        dependencies: ['BillingRepository'],
+        line: 4,
+        requires: ['fixture/BillingRepository'],
+        layers: ['AppLayer', 'BillingService.layer'],
       },
       {
-        name: 'OrdersService',
-        kind: 'service',
         key: 'fixture/OrdersService',
-        domain: 'orders',
+        name: 'OrdersService',
         file: 'src/orders/orders.service.ts',
-        dependencies: ['BillingService'],
+        line: 4,
+        requires: ['fixture/BillingService'],
+        layers: ['AppLayer', 'OrdersService.layer'],
       },
     ]);
   });
 
-  it('names each method span after Effect.fn, or <Service>.<method> without one', () => {
+  it('reads the methods from the shape, their span and their calls, through local helpers', () => {
     expect(
       graph.services.flatMap((service) =>
-        service.methods.map((method) => [method.id, method.spanName]),
+        service.methods.map(({ id, spanName, line, calls }) => [id, spanName, line, calls]),
       ),
     ).toEqual([
-      ['BillingRepository.findInvoice', 'BillingRepository.findInvoice'],
-      ['BillingRepository.saveInvoice', 'BillingRepository.saveInvoice'],
-      ['BillingService.charge', 'Billing.charge'],
-      ['BillingService.refund', 'Billing.refund'],
-      ['OrdersService.count', 'OrdersService.count'],
-      ['OrdersService.place', 'Orders.place'],
-    ]);
-    const charge = graph.services[1]?.methods[0];
-    expect(charge).toMatchObject({ file: 'src/billing/billing.service.ts', line: 19 });
-  });
-
-  it('finds exported Effect.fn programs of use-case files, with the methods they call', () => {
-    expect(graph.useCases).toEqual([
-      {
-        id: 'usecase:Checkout.cancel',
-        name: 'cancel',
-        spanName: 'Checkout.cancel',
-        domain: 'orders',
-        file: 'src/orders/orders.usecases.ts',
-        line: 13,
-        dependencies: ['BillingService'],
-        calls: ['BillingService.refund'],
-      },
-      {
-        id: 'usecase:Checkout.run',
-        name: 'checkout',
-        spanName: 'Checkout.run',
-        domain: 'orders',
-        file: 'src/orders/orders.usecases.ts',
-        line: 5,
-        dependencies: ['BillingService', 'OrdersService'],
-        calls: ['BillingService.refund', 'OrdersService.place'],
-      },
-      {
-        id: 'usecase:Checkout.runAudit',
-        name: 'run',
-        spanName: 'Checkout.runAudit',
-        domain: 'orders',
-        file: 'src/orders/orders.usecases.ts',
-        line: 24,
-        dependencies: [],
-        calls: [],
-      },
+      // Declared in a type, implemented by `Layer.effect`: located at the implementation.
+      ['fixture/BillingRepository#findInvoice', 'BillingRepository.findInvoice', 22, []],
+      ['fixture/BillingRepository#saveInvoice', 'BillingRepository.saveInvoice', 25, []],
+      // `charge` calls the repository through the helper `loadInvoice`.
+      [
+        'fixture/BillingService#charge',
+        'Billing.charge',
+        19,
+        ['fixture/BillingRepository#findInvoice'],
+      ],
+      // `refund` is returned as a shorthand of a local `Effect.fn`.
+      [
+        'fixture/BillingService#refund',
+        'Billing.refund',
+        23,
+        ['fixture/BillingRepository#findInvoice', 'fixture/BillingRepository#saveInvoice'],
+      ],
+      // No span: none is made up.
+      ['fixture/OrdersService#count', null, 13, []],
+      ['fixture/OrdersService#place', 'Orders.place', 8, ['fixture/BillingService#charge']],
     ]);
   });
 
-  it('links services that yield each other and methods that call each other', () => {
-    expect(graph.edges).toEqual([
-      {
-        kind: 'requires',
-        from: 'BillingService',
-        to: 'BillingRepository',
-        sourceService: 'BillingService',
-        targetService: 'BillingRepository',
-      },
-      {
-        kind: 'calls',
-        from: 'BillingService.charge',
-        to: 'BillingRepository.findInvoice',
-        sourceService: 'BillingService',
-        targetService: 'BillingRepository',
-        via: 'loadInvoice',
-      },
-      {
-        kind: 'calls',
-        from: 'BillingService.refund',
-        to: 'BillingRepository.findInvoice',
-        sourceService: 'BillingService',
-        targetService: 'BillingRepository',
-        via: 'loadInvoice',
-      },
-      {
-        kind: 'calls',
-        from: 'BillingService.refund',
-        to: 'BillingRepository.saveInvoice',
-        sourceService: 'BillingService',
-        targetService: 'BillingRepository',
-      },
-      {
-        kind: 'requires',
-        from: 'OrdersService',
-        to: 'BillingService',
-        sourceService: 'OrdersService',
-        targetService: 'BillingService',
-      },
-      {
-        kind: 'calls',
-        from: 'OrdersService.place',
-        to: 'BillingService.charge',
-        sourceService: 'OrdersService',
-        targetService: 'BillingService',
-      },
-    ]);
-  });
-
-  it('lists every span name as a program, skipping test files', () => {
+  it('finds the programs, what their type requires and what they call, across files', () => {
     expect(
-      graph.programs.map(({ spanName, id, group, domain, owner }) => [
-        spanName,
+      graph.programs.map(({ id, spanName, exported, requires, calls }) => [
         id,
-        group,
-        domain,
-        owner,
+        spanName,
+        exported,
+        requires,
+        calls,
       ]),
     ).toEqual([
-      ['Billing.charge', 'BillingService.charge', 'service', 'billing', 'BillingService'],
-      ['Billing.refund', 'BillingService.refund', 'service', 'billing', 'BillingService'],
       [
-        'BillingRepository.findInvoice',
-        'BillingRepository.findInvoice',
-        'repository',
-        'billing',
-        'BillingRepository',
+        'src/orders/orders.http.ts#handleCheckout',
+        'http.checkout',
+        true,
+        ['fixture/BillingService', 'fixture/OrdersService'],
+        ['src/orders/orders.usecases.ts#checkout'],
+      ],
+      ['src/orders/orders.usecases.ts#audit', 'Checkout.audit', false, [], []],
+      [
+        'src/orders/orders.usecases.ts#cancel',
+        'Checkout.cancel',
+        true,
+        ['fixture/BillingService'],
+        ['fixture/BillingService#refund'],
       ],
       [
-        'BillingRepository.saveInvoice',
-        'BillingRepository.saveInvoice',
-        'repository',
-        'billing',
-        'BillingRepository',
+        'src/orders/orders.usecases.ts#checkout',
+        'Checkout.run',
+        true,
+        ['fixture/BillingService', 'fixture/OrdersService'],
+        ['fixture/BillingService#refund', 'fixture/OrdersService#place'],
       ],
-      ['Checkout.audit', 'program:Checkout.audit', 'usecase', 'orders', null],
-      ['Checkout.cancel', 'usecase:Checkout.cancel', 'usecase', 'orders', null],
-      ['Checkout.run', 'usecase:Checkout.run', 'usecase', 'orders', null],
-      ['Checkout.runAudit', 'usecase:Checkout.runAudit', 'usecase', 'orders', null],
-      ['http.checkout', 'program:http.checkout', 'http', 'orders', null],
-      ['Orders.place', 'OrdersService.place', 'service', 'orders', 'OrdersService'],
-      ['OrdersService.count', 'OrdersService.count', 'service', 'orders', 'OrdersService'],
+      [
+        'src/orders/orders.usecases.ts#run',
+        'Checkout.runAudit',
+        true,
+        [],
+        ['src/orders/orders.usecases.ts#audit'],
+      ],
     ]);
   });
 
-  it('finds layer roots and counts everything', () => {
-    expect(graph.layerRoots).toEqual([
+  it('reads each layer from its type, and the layers it is built from', () => {
+    expect(graph.layers).toEqual([
       {
         id: 'AppLayer',
-        name: 'AppLayer',
-        services: ['BillingService', 'OrdersService'],
         file: 'src/main.ts',
         line: 6,
+        provides: ['fixture/BillingService', 'fixture/OrdersService'],
+        requires: [],
+        errors: [],
+        uses: ['OrdersService.layer', 'BillingService.layer', 'BillingRepositoryLive'],
+      },
+      {
+        id: 'BillingRepositoryLive',
+        file: 'src/billing/billing.repo.ts',
+        line: 17,
+        provides: ['fixture/BillingRepository'],
+        requires: [],
+        errors: [],
+        uses: [],
+      },
+      {
+        id: 'BillingService.layer',
+        file: 'src/billing/billing.service.ts',
+        line: 27,
+        provides: ['fixture/BillingService'],
+        requires: ['fixture/BillingRepository'],
+        errors: [],
+        uses: [],
+      },
+      {
+        id: 'OrdersService.layer',
+        file: 'src/orders/orders.service.ts',
+        line: 17,
+        provides: ['fixture/OrdersService'],
+        requires: ['fixture/BillingService'],
+        errors: [],
+        uses: [],
       },
     ]);
-    expect(graph.stats).toEqual({
-      services: 3,
-      methods: 6,
-      programs: 11,
-      useCases: 3,
-      useCaseCalls: 3,
-      serviceDependencies: 2,
-      methodCalls: 4,
-    });
+    expect(graph.stats).toEqual({ services: 3, methods: 6, programs: 5, layers: 4, calls: 9 });
   });
 
-  it('takes the root, exclusions and conventions from options', () => {
-    const narrowed = generate({
-      project,
-      root: 'src/orders',
-      exclude: ['**/*.http.ts'],
-      groups: { '.usecases.ts': 'workflow' },
-      kinds: { Service: 'domain-service' },
-    });
-    expect(narrowed.services.map(({ name, kind, domain }) => [name, kind, domain])).toEqual([
-      ['OrdersService', 'domain-service', 'application'],
+  it('takes the root and the exclusions from options', () => {
+    const narrowed = generate({ project, root: 'src/orders', exclude: ['**/*.http.ts'] });
+    // BillingService is a library here: it is required, but not described.
+    expect(narrowed.services.map((service) => [service.key, service.requires])).toEqual([
+      ['fixture/OrdersService', ['fixture/BillingService']],
     ]);
-    expect(narrowed.useCases).toEqual([]);
-    expect(narrowed.programs.map(({ spanName, group }) => [spanName, group])).toEqual([
-      ['Checkout.audit', 'workflow'],
-      ['Checkout.cancel', 'workflow'],
-      ['Checkout.run', 'workflow'],
-      ['Checkout.runAudit', 'workflow'],
-      ['Orders.place', 'domain-service'],
-      ['OrdersService.count', 'domain-service'],
+    expect(narrowed.programs.map((program) => program.spanName)).toEqual([
+      'Checkout.audit',
+      'Checkout.cancel',
+      'Checkout.run',
+      'Checkout.runAudit',
     ]);
   });
 });
@@ -241,11 +206,7 @@ describe('createGenerator', () => {
   afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
   it('sees files changed and added since the last run', () => {
-    cpSync(path.join(fixture, 'src'), path.join(directory, 'src'), { recursive: true });
-    writeFileSync(
-      path.join(directory, 'tsconfig.json'),
-      JSON.stringify({ compilerOptions: { noEmit: true }, include: ['src/**/*.ts'] }),
-    );
+    copyFixture(directory);
     const generator = createGenerator({ project: path.join(directory, 'tsconfig.json') });
     try {
       expect(generator.generate().stats.services).toBe(3);
@@ -269,7 +230,9 @@ describe('createGenerator', () => {
         'Clock',
         'OrdersService',
       ]);
-      expect(next.programs.map((program) => program.spanName)).toContain('Invoices.find');
+      expect(
+        next.services.flatMap((service) => service.methods.map((method) => method.spanName)),
+      ).toContain('Invoices.find');
       rmSync(clock);
       expect(generator.generate({ deleted: [clock] }).stats.services).toBe(3);
     } finally {
@@ -292,44 +255,37 @@ describe('slayers-effect-graph', () => {
     const out = path.join(directory, 'nested/graph.json');
     const result = cli(['--project', project, '--out', out]);
     expect(result.status).toBe(0);
-    expect(result.stderr).toMatch(/3 services, \d+ methods, 3 use cases/);
+    expect(result.stderr).toMatch(/3 services, 6 methods, 4 layers, 5 programs/);
     const written = JSON.parse(readFileSync(out, 'utf8')) as ArchitectureGraph;
-    expect(written.useCases.map((useCase) => useCase.spanName)).toEqual([
-      'Checkout.cancel',
-      'Checkout.run',
-      'Checkout.runAudit',
+    expect(written.version).toBe(2);
+    expect(written.services.map((service) => service.key)).toEqual([
+      'fixture/BillingRepository',
+      'fixture/BillingService',
+      'fixture/OrdersService',
     ]);
   });
 
-  it('prints to standard output, in the chosen format, with repeated key=value flags', () => {
+  it('prints to standard output, in the chosen format', () => {
     const mermaid = cli(['-p', project, '-f', 'mermaid']);
     expect(mermaid.status).toBe(0);
     expect(mermaid.stdout).toMatch(/^classDiagram/);
+    expect(mermaid.stdout).toContain('fixture_OrdersService ..> fixture_BillingService : requires');
 
-    const json = cli([
-      '-p',
-      project,
-      '-g',
-      '.usecases.ts=workflow',
-      '-g',
-      '.http.ts=web',
-      '-k',
-      'Service=thing',
-    ]);
+    const layers = cli(['-p', project, '-f', 'layers']);
+    expect(layers.stdout).toMatch(/^flowchart TB/);
+    expect(layers.stdout).toContain('layer_AppLayer --> layer_BillingRepositoryLive');
+
+    const json = cli(['-p', project, '-x', '**/billing/**']);
     const graph = JSON.parse(json.stdout) as ArchitectureGraph;
-    expect(new Set(graph.programs.map((program) => program.group))).toEqual(
-      new Set(['thing', 'repository', 'workflow', 'web']),
-    );
-    expect(new Set(graph.services.map((service) => service.kind))).toEqual(
-      new Set(['repository', 'thing']),
-    );
+    expect(graph.services.map((service) => service.key)).toEqual(['fixture/OrdersService']);
   });
 
   it('explains itself with --help and refuses bad input with exit code 1', () => {
     const help = cli(['--help']);
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('--watch, -w');
-    expect(help.stdout).toContain('EFFECT_DEBUG_SERVICE_GRAPH');
+    expect(help.stdout).toContain('TypeScript checker');
+    expect(help.stdout).not.toContain('--group');
 
     const watchWithoutOut = cli(['-p', project, '--watch']);
     expect(watchWithoutOut.status).toBe(1);
@@ -346,11 +302,7 @@ describe('slayers-effect-graph', () => {
 
   it('--watch rewrites the file on changes, survives a broken file, and stops on SIGTERM', async () => {
     const watched = path.join(directory, 'watched');
-    cpSync(path.join(fixture, 'src'), path.join(watched, 'src'), { recursive: true });
-    writeFileSync(
-      path.join(watched, 'tsconfig.json'),
-      JSON.stringify({ compilerOptions: { noEmit: true }, include: ['src/**/*.ts'] }),
-    );
+    copyFixture(watched);
     const out = path.join(watched, 'graph.json');
     const child = spawn(process.execPath, [
       bin,

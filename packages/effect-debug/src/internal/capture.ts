@@ -19,7 +19,6 @@ import {
 } from 'effect';
 import type * as Scope from 'effect/Scope';
 import type { TelemetryEntry, TelemetryValue } from '../TelemetryStore.ts';
-import { dashboardAttribute } from './dashboard.ts';
 import type { SpanFailure } from './liveTelemetryService.ts';
 import { decisionAttribute } from './tailSampling.ts';
 
@@ -44,7 +43,6 @@ export class Capture extends Context.Service<
 interface CaptureSettings {
   readonly attributeLimit: number;
   readonly valueLengthLimit: number;
-  readonly dashboardTraces: boolean;
 }
 
 const formatValue = (value: unknown, limit: number): string => {
@@ -89,14 +87,10 @@ const retainAttributes = (
   return retained;
 };
 
-/**
- * Hands entries to the sinks. A trace the dashboard marks as its own is discarded at once (unless
- * `EFFECT_DEBUG_DASHBOARD_TRACES`): the sinks get a `TraceDiscarded`, and never its later entries.
- */
+/** Hands entries to the sinks. */
 class Hub {
   readonly sinks = new Set<Sink>();
   readonly settings: CaptureSettings;
-  readonly discarded = new Set<string>();
   /** Subscribed sinks that print the logs themselves. */
   consoleReplacements = 0;
 
@@ -105,19 +99,7 @@ class Hub {
   }
 
   emit(entry: TelemetryEntry) {
-    if (entry.traceId !== undefined && this.discarded.has(entry.traceId)) return;
     for (const sink of this.sinks) sink(entry);
-  }
-
-  discard(traceId: string) {
-    if (this.settings.dashboardTraces || this.discarded.has(traceId)) return;
-    this.emit({ _tag: 'TraceDiscarded', at: Date.now(), traceId });
-    this.discarded.add(traceId);
-    // Keep the most recent ones: a set, in insertion order.
-    if (this.discarded.size > 10_000) {
-      const [oldest] = this.discarded;
-      if (oldest !== undefined) this.discarded.delete(oldest);
-    }
   }
 }
 
@@ -171,7 +153,6 @@ class CapturedSpan extends Tracer.NativeSpan {
   override attribute(key: string, value: unknown) {
     super.attribute(key, value);
     this.delegate.attribute(key, value);
-    if (key === dashboardAttribute && value === true) this.hub.discard(this.traceId);
     this.hub.emit({
       _tag: 'SpanAttribute',
       at: Date.now(),
@@ -298,10 +279,6 @@ export const CaptureLayer = Layer.effectContext(
       valueLengthLimit: Math.max(
         1,
         yield* Config.Number('EFFECT_DEBUG_VALUE_LENGTH_LIMIT').pipe(Config.withDefault(4_000)),
-      ),
-      // The dashboard polls every 750ms: its requests stay out of the telemetry unless asked for.
-      dashboardTraces: yield* Config.Boolean('EFFECT_DEBUG_DASHBOARD_TRACES').pipe(
-        Config.withDefault(false),
       ),
     });
     const capture: Capture['Service'] = {

@@ -13,8 +13,17 @@ import * as Html from 'effect/ui/html/Html';
 import * as HtmlSubscription from 'effect/ui/html/HtmlSubscription';
 import { TelemetryApi } from './api.ts';
 import { FocusElement, LoadServiceGraph, SavePreference } from './commands.ts';
-import { type DashboardModel, Msg, derive, frameOf, opaque, previewTraceOf } from './model.ts';
 import {
+  type DashboardModel,
+  Msg,
+  derive,
+  fitKeyOf,
+  frameOf,
+  opaque,
+  previewTraceOf,
+} from './model.ts';
+import {
+  type ReplayEffect,
   type ReplayEvent,
   type ReplayState,
   initialReplayState,
@@ -24,8 +33,13 @@ import {
 } from './replay.ts';
 import { SearchBox } from './SearchBox.ts';
 import {
+  type Grouping,
+  type LayerBuild,
+  type RuntimeCall,
   type TelemetryTrace,
+  clampGroupingDepth,
   collectArrivals,
+  defaultGrouping,
   laneDragLayout,
   mergeTraces,
   replayLoopDelayMs,
@@ -48,6 +62,8 @@ export interface DashboardProps {
   readonly hiddenNodeIds: ReadonlySet<string>;
   readonly laneOrder: ReadonlyArray<string>;
   readonly hasCustomLaneOrder: boolean;
+  readonly grouping: Grouping;
+  readonly revealAll: boolean;
   readonly reduceMotion: boolean;
 }
 
@@ -185,6 +201,42 @@ const replayableTraces = (model: DashboardModel) => model.completedTraces;
 const traceById = (model: DashboardModel, traceId: string) =>
   model.completedTraces.find((trace) => trace.traceId === traceId);
 
+const saveOf = (effect: ReplayEffect): SaveCommand => {
+  switch (effect._tag) {
+    case 'PersistHiddenNodes':
+      return SavePreference.make({
+        key: storageKeys.hidden,
+        value: effect.nodeIds.length === 0 ? null : JSON.stringify(effect.nodeIds),
+      });
+    case 'PersistLaneOrder':
+      return SavePreference.make({
+        key: storageKeys.laneOrder,
+        value: effect.laneOrder === null ? null : JSON.stringify(effect.laneOrder),
+      });
+    case 'PersistGrouping':
+      return SavePreference.make({
+        key: storageKeys.grouping,
+        value: effect.grouping === null ? null : JSON.stringify(effect.grouping),
+      });
+    case 'PersistRevealAll':
+      return SavePreference.make({
+        key: storageKeys.revealAll,
+        value: effect.revealAll ? 'true' : null,
+      });
+  }
+};
+
+const sameCalls = (previous: ReadonlyArray<RuntimeCall>, next: ReadonlyArray<RuntimeCall>) =>
+  previous.length === next.length &&
+  previous.every((call, index) => call.from === next[index]?.from && call.to === next[index]?.to);
+
+/** Builds change only while the app starts: compared by id and status. */
+const sameLayers = (previous: ReadonlyArray<LayerBuild>, next: ReadonlyArray<LayerBuild>) =>
+  previous.length === next.length &&
+  previous.every(
+    (build, index) => build.id === next[index]?.id && build.status === next[index]?.status,
+  );
+
 /**
  * Runs events through the replay machine, then records the spans that arrived (completed) since
  * the last step, as the original page did in an effect after each render.
@@ -198,19 +250,7 @@ const stepReplay = (
   for (const event of events) {
     const next = transition(replay, event);
     replay = next.state;
-    for (const effect of next.effects) {
-      saves.push(
-        effect._tag === 'PersistHiddenNodes'
-          ? SavePreference.make({
-              key: storageKeys.hidden,
-              value: effect.nodeIds.length === 0 ? null : JSON.stringify(effect.nodeIds),
-            })
-          : SavePreference.make({
-              key: storageKeys.laneOrder,
-              value: effect.laneOrder === null ? null : JSON.stringify(effect.laneOrder),
-            }),
-      );
-    }
+    for (const effect of next.effects) saves.push(saveOf(effect));
   }
   let next: DashboardModel = replay === model.replay ? model : { ...model, replay };
   const derived = derive(next);
@@ -230,7 +270,7 @@ const stepReplay = (
     next = { ...next, replay };
   }
   // Fit each trace once, unless the user zoomed or panned: then only when they ask.
-  const fitKey = derived.trace?.traceId ?? 'trace';
+  const fitKey = fitKeyOf(next);
   const fitToken =
     !replay.isGraphViewportManual &&
     !replay.fittedGraphKeys.has(fitKey) &&
@@ -274,6 +314,8 @@ export const Dashboard = Html.component({
       completedTraces: [],
       activeTraces: [],
       operations: [],
+      calls: [],
+      layers: [],
       serviceGraph: undefined,
       serviceGraphError: null,
       latestObservedTraceId: null,
@@ -285,6 +327,7 @@ export const Dashboard = Html.component({
       laneDrag: null,
       nodeMenu: null,
       hiddenMenuOpen: false,
+      groupingMenuOpen: false,
       reveal: '',
       fitToken: '',
     }).run(LoadServiceGraph.make()),
@@ -295,6 +338,8 @@ export const Dashboard = Html.component({
       return $.set(step.model).run(...step.saves);
     };
     const trace = previewTraceOf(model);
+    const grouping = model.replay.grouping;
+    const setGrouping = (next: Grouping) => replayStep([{ type: 'SET_GROUPING', grouping: next }]);
 
     switch (msg._tag) {
       case 'Polled': {
@@ -315,12 +360,16 @@ export const Dashboard = Html.component({
           )
             ? model.operations
             : snapshot.operations;
+        const calls = sameCalls(model.calls, snapshot.calls) ? model.calls : snapshot.calls;
+        const layers = sameLayers(model.layers, snapshot.layers) ? model.layers : snapshot.layers;
         if (
           model.load === 'ready' &&
           model.pollError === null &&
           completedTraces === model.completedTraces &&
           activeTraces === model.activeTraces &&
-          operations === model.operations
+          operations === model.operations &&
+          calls === model.calls &&
+          layers === model.layers
         ) {
           return model; // nothing changed: no render, and the replay runs on untouched
         }
@@ -331,6 +380,8 @@ export const Dashboard = Html.component({
           completedTraces,
           activeTraces,
           operations,
+          calls,
+          layers,
           latestObservedTraceId: completedTraces[0]?.traceId ?? model.latestObservedTraceId,
         };
         const events: Array<ReplayEvent> = [];
@@ -477,10 +528,10 @@ export const Dashboard = Html.component({
       case 'ChangedScale':
         return replayStep([{ type: 'SET_GRAPH_SCALE', graphScale: clamp(msg.scale, 0.05, 1.5) }]);
       case 'ClickedFit':
-        return replayStep([{ type: 'REQUEST_GRAPH_FIT', graphKey: trace?.traceId ?? 'trace' }]);
+        return replayStep([{ type: 'REQUEST_GRAPH_FIT', graphKey: fitKeyOf(model) }]);
       case 'Fitted':
         return replayStep([
-          { type: 'FIT_GRAPH', graphKey: trace?.traceId ?? 'trace', graphScale: msg.scale },
+          { type: 'FIT_GRAPH', graphKey: fitKeyOf(model), graphScale: msg.scale },
         ]);
       case 'PannedGraph':
         return model.replay.isGraphViewportManual
@@ -500,6 +551,30 @@ export const Dashboard = Html.component({
         return replayStep([{ type: 'SHOW_ALL_NODES' }], { ...model, hiddenMenuOpen: false });
       case 'ClickedResetLanes':
         return replayStep([{ type: 'RESET_LANE_ORDER' }], { ...model, hiddenMenuOpen: false });
+      case 'ClickedRevealAll':
+        return replayStep([{ type: 'TOGGLE_REVEAL_ALL' }]);
+      case 'ToggledGroupingMenu':
+        return $.evolve({ groupingMenuOpen: msg.open });
+      case 'ChangedGroupingDepth':
+        return setGrouping({ ...grouping, depth: clampGroupingDepth(msg.depth) });
+      case 'ClickedAddGroupRule':
+        return setGrouping({ ...grouping, rules: [...grouping.rules, { lane: '', pattern: '' }] });
+      case 'ChangedGroupRule':
+        return setGrouping({
+          ...grouping,
+          rules: grouping.rules.map((rule, index) =>
+            index === msg.index
+              ? { lane: msg.lane ?? rule.lane, pattern: msg.pattern ?? rule.pattern }
+              : rule,
+          ),
+        });
+      case 'ClickedRemoveGroupRule':
+        return setGrouping({
+          ...grouping,
+          rules: grouping.rules.filter((_, index) => index !== msg.index),
+        });
+      case 'ClickedResetGrouping':
+        return setGrouping(defaultGrouping);
       case 'GrabbedLane':
         return $.evolve({ laneDrag: { group: msg.group, startX: msg.x, offset: 0 } });
       case 'MovedLane':

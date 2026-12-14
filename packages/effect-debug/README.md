@@ -6,26 +6,33 @@ which ones run where yourself ([see below](#choosing-by-environment)). Their tun
 `Config`.
 
 ```ts
-import { DebugLayer, HttpLogger, LiveTelemetry, PrettyLogger } from '@slayers/effect-debug';
+import { DebugLayer, ServiceMap } from '@slayers/effect-debug';
 
-// The whole program: span trees in the terminal and the dashboard's data.
-Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
+// The whole program: span trees in the terminal, the dashboard and the MCP server on a port of
+// their own, and the services as their layers build.
+Layer.launch(HttpLive).pipe(Effect.provide(DebugLayer), ServiceMap.observe, NodeRuntime.runMain);
 ```
 
-`DebugLayer` is `PrettyLoggerLayer` and `LiveTelemetryLayer` together. Provide either one alone
-when you only want that one; together, in any order or side by side in `Layer.mergeAll`, they share
-one capture: a single tracer and logger that turn each span, span event and log into an entry,
-which the terminal renders and the dashboard stores. Both show the same traces, with the same
-values, and the dashboard's own requests are left out of both.
+Each tool is a layer of its own; `DebugLayer` is all three:
+
+| Layer                            | What it does                                                                      |
+| -------------------------------- | --------------------------------------------------------------------------------- |
+| `PrettyLogger.PrettyLoggerLayer` | The span trees in the terminal.                                                   |
+| `Dashboard.layer`                | Records the traces and serves the dashboard on the debug server.                  |
+| `Mcp.layer`                      | The same data for agents: an MCP server at `/mcp` on the debug server.            |
+| `ServiceMap.observe` (no layer)  | Records the layers your app builds, so the dashboard shows services before spans. |
+
+The terminal and the dashboard share one capture: a single tracer and logger that turn each span,
+span event and log into an entry, which the terminal renders and the dashboard stores. Both show
+the same traces, with the same values.
 
 The capture decorates the tracer you already have (Effect's `Otlp`…), which still gets every span
 and the logs as span events. The settings it shares:
 
-| Config                            | Default | Effect                                                     |
-| --------------------------------- | ------- | ---------------------------------------------------------- |
-| `EFFECT_DEBUG_ATTRIBUTE_LIMIT`    | `64`    | Attributes kept per span.                                  |
-| `EFFECT_DEBUG_VALUE_LENGTH_LIMIT` | `4000`  | Characters kept per value.                                 |
-| `EFFECT_DEBUG_DASHBOARD_TRACES`   | `false` | `true` keeps the dashboard's own requests, in both places. |
+| Config                            | Default | Effect                     |
+| --------------------------------- | ------- | -------------------------- |
+| `EFFECT_DEBUG_ATTRIBUTE_LIMIT`    | `64`    | Attributes kept per span.  |
+| `EFFECT_DEBUG_VALUE_LENGTH_LIMIT` | `4000`  | Characters kept per value. |
 
 ## `PrettyLogger`: one tree per trace
 
@@ -73,34 +80,36 @@ const LoggerLayer = Layer.unwrap(
 );
 ```
 
-The same goes for the dashboard: provide `LiveTelemetryLayer` and `LiveTelemetryHttpLayer` only
-where you want them (`Layer.empty` elsewhere).
+The same goes for the dashboard: provide `Dashboard.layer` only where you want it (`Layer.empty`
+elsewhere).
 
-## `LiveTelemetry`: a dashboard in the browser
+## `Dashboard`: a dashboard in the browser
 
 ![The live telemetry dashboard, replaying a request over its service graph](../../docs/live-telemetry.png)
 
-`LiveTelemetryLayer` keeps the running traces and the recently completed ones in memory, bounded
-by count, age, entries per trace and value length, and counts every span name it sees (the
-runtime service graph). `LiveTelemetryHttpLayer` serves the dashboard at `/_debug/telemetry`.
+`Dashboard.layer` keeps the running traces and the recently completed ones in memory, bounded by
+count, age, entries per trace and value length, and counts every span name it sees. It serves the
+dashboard on the **debug server**, an HTTP server of its own, apart from your app's: nothing to add
+to your routes, and no route of yours can collide with it.
 
 ```ts
-// The HTTP server gets the routes,
-const Routes = Layer.mergeAll(MyRoutes, LiveTelemetry.LiveTelemetryHttpLayer);
-// or at another URL: LiveTelemetry.makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })
-// and the whole program the data they read.
-Layer.launch(HttpRouter.serve(Routes)).pipe(Effect.provide(DebugLayer), NodeRuntime.runMain);
+Layer.launch(HttpLive).pipe(Effect.provide(Dashboard.layer), NodeRuntime.runMain);
+// Effect debug: http://127.0.0.1:4242
 ```
 
-The routes read files from your installed `effect` with `FileSystem` and `Path`, which a platform
-server layer such as `NodeHttpServer.layer` already provides.
+| Config              | Default     | Effect                                                                             |
+| ------------------- | ----------- | ---------------------------------------------------------------------------------- |
+| `EFFECT_DEBUG_PORT` | `4242`      | The debug server's port. Taken: a free one, logged. `0`: any free port.            |
+| `EFFECT_DEBUG_HOST` | `127.0.0.1` | Where it listens. It serves your app's data without authentication: keep it local. |
+
+`Dashboard.Server` gives its `url`. The debug server itself is not traced: neither the page's
+polls nor the MCP sessions show in the terminal or the dashboard.
 
 That's all: the page is an [`effect/ui`](https://effect.website) app served as plain ES modules.
 There is no build step, no bundle, no CDN and no other dependency: the browser loads the
 dashboard's modules and the `effect` modules they import from your own installed `effect`,
 through an import map (about 270 modules, 1.2 MB gzipped, mounted in 0.3 to 0.5 s on localhost,
-cached for good after the first visit). Its own requests stay out of the dashboard, and out of the
-terminal, unless `EFFECT_DEBUG_DASHBOARD_TRACES=true`.
+cached for good after the first visit).
 
 What it shows:
 
@@ -111,13 +120,15 @@ What it shows:
   one of 20 s both take 6 to 30 s at 1×.
 - **The span waterfall**, indented by depth, with each span's progress during the replay, its
   outcome and, one click away, its logs (annotations and causes included).
-- **The service graph**: one lane per kind (use cases, services, repositories, adapters,
-  authorization, HTTP, context, infrastructure, other), one node per service or program the trace
-  touched, the calls between them as curves that a dot travels along as the replay reaches them,
-  and each node's totals since the server started. Nodes that run at the same time share a row.
-  Drag a lane by its handle to reorder the lanes; hide a node from its card, its right-click menu
-  or its span's eye. Both choices are kept in `localStorage`. Zoom, fit and pan (drag the
-  background).
+- **The service graph**: one node per service or program the trace touched, in columns taken
+  from the span names (see below), the calls between them as curves that a dot travels along as
+  the replay reaches them, and each node's totals since the server started. Nodes that run at the
+  same time share a row. The eye button reveals every node discovered since the server started:
+  the services seen built (with `ServiceMap.observe`) and every node a span ran in. The trace's
+  nodes stay on top, the others show faint, joined by their dependencies and the calls seen
+  before. The more spans arrive, the more of the app shows. Drag a column by its handle to
+  reorder the columns; hide a node from its card, its right-click menu or its span's eye. These
+  choices are kept in `localStorage`. Zoom, fit and pan (drag the background).
 - **Search** (`/`) over services, methods and spans, which also filters the graph.
 - **Keyboard**: `J`/`K` previous and next trace, `⇧J`/`⇧K` previous and next span, `Space`
   play or pause, `R` auto-replay, `O` the selected span's logs, `Esc` close, `Ctrl+/` (`⌘/`) the
@@ -129,197 +140,62 @@ with a "Reconnecting" badge. It plays no sound.
 
 ### The service graph
 
-Without anything else, the graph comes from the span names seen at runtime: `Orders.get` is the
-method `get` of an `Orders` node in the Services lane (a `…Repository` goes to Repositories, an
-`…Adapter` to Adapters), `Policy.*` spans go to Authorization, SQL spans (`kysely.*`, `sql.*`…)
-to Infrastructure, other client spans to Adapters and server spans to HTTP, one node per route.
+The graph joins three sources by service key (`app/Orders`): what the code declares, what the app
+built, and what ran.
 
-For the real map, generate it from your code with the `slayers-effect-graph` command this
-package ships, and point `EFFECT_DEBUG_SERVICE_GRAPH` at the file. Spans then map to its services,
-use cases and programs by span name; a span it doesn't know still gets a node of its own. The
-dashboard reloads the file every 3 seconds, so `--watch` keeps it current.
+- **Spans**: `Orders.get` is the method `get` of a node `Orders`, or of the service named
+  `Orders` when one is known.
+- **Layers built**, with `ServiceMap.observe`: a node for each service of the app, as soon as its
+  layer builds, before any request, joined to the services its build read.
+- **The code**, with the `slayers-effect-graph` command: every service, its methods by span name,
+  every program, and what requires and calls what.
 
-```sh
-pnpm add -D typescript@7.0.2 @effect/platform-node   # the command's two optional peers
-slayers-effect-graph -p tsconfig.json -o effect-graph.json --watch
-EFFECT_DEBUG_SERVICE_GRAPH=effect-graph.json node src/main.ts
-```
+A span name is a dot path, and the columns come from it: `app.orders.repo.find` belongs to
+`app.orders.repo`, in the column `app` at path depth 1 and `app.orders` at depth 2. A service with
+no span yet is in the column of its name. Server spans go to the Handlers column, one node per
+route; a name without a dot goes to Top level. The columns button sets the depth, and adds columns
+of your own: a name and a glob over span names or service keys (`*Repository.*`, `kysely.*`), the
+first match winning.
 
-The command reads your project without running it, with TypeScript 7's own API
-(`typescript/unstable/sync`, which starts a `tsgo` process), and is an `effect/cli` program run by
-`@effect/platform-node`. Both are optional peers, only needed for the command: the layers never
-load them. Because that TypeScript API is unstable, the peer is pinned to `7.0.2`.
+## `ServiceMap`: the services, as the app builds them
 
-| Option                  | Meaning                                                                                                                  |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `-p, --project <file>`  | The `tsconfig.json` to analyze. Its files are the input. Default `./tsconfig.json`.                                      |
-| `-o, --out <file>`      | Where to write. Default: standard output.                                                                                |
-| `-f, --format <format>` | `json` (default), `mermaid` (a class diagram of the services) or `layers` (a flowchart of the Layer roots).              |
-| `-r, --root <dir>`      | Analyze only files under `<dir>`. Its subdirectories are the domains. Default: the deepest directory holding every file. |
-| `-x, --exclude <glob>`  | Skip files, relative to the tsconfig directory. Repeatable. `*.test.*` and `*.spec.*` are always skipped.                |
-| `-g, --group <s=group>` | Files ending with `<s>` get `<group>`, like `.handlers.ts=http`. Repeatable. The group `usecase` marks use-case files.   |
-| `-k, --kind <s=kind>`   | Service classes ending with `<s>` get `<kind>`, like `Gateway=adapter`. Repeatable.                                      |
-| `-w, --watch`           | Regenerate on change. Needs `--out`.                                                                                     |
-
-For a layout like `src/lib/<domain>/<domain>.service.ts`:
-
-```sh
-slayers-effect-graph -p tsconfig.json --root src/lib -x 'src/lib/db/migrations/**' -o effect-graph.json
-```
-
-From code, `@slayers/effect-debug/graph` exports `generate({ project, root, … })`, which returns
-the graph, `createGenerator(options)`, which keeps `tsgo` running between runs (call
-`generate({ changed, created, deleted })`, then `close()`), and `command`, the `effect/cli`
-command itself, to mount as a subcommand of your own CLI.
-
-#### What it finds
-
-The analysis is syntactic: it follows naming conventions, not types.
-
-- **Services**: top-level classes that extend `Context.Service<...>()('key', ...)`. Their methods
-  come from the object returned by `make`, or by the function given to `Layer.effect(Service, ...)`.
-  Without one, from the members of the shape type that mention `Effect<`.
-- **Dependencies**: variables bound with `yield*` to a service (`const orders = yield* Orders`).
-- **Calls**: `orders.place(...)` where `orders` is such a variable and `place` a known method.
-  Calls made through a local helper of the service are kept, with the helper's name in `via`.
-- **Use cases**: exported `Effect.fn('name')` programs in files of the `usecase` group
-  (`*.usecases.ts` by default).
-- **Programs**: every span name in the project. Use cases and methods first, then any other
-  variable whose initializer calls `*.fn('name')` or `*.withSpan('name')`.
-- **Layer roots**: top-level variables built with `Layer.mergeAll` that mention services.
-
-Default groups, by file suffix: `.usecases.ts` → `usecase`, `.service.ts` → `service`,
-`.repo.ts`/`.repository.ts` → `repository`, `.adapter.ts` → `adapter`, `.authorization.ts` →
-`authorization`, `.http.ts` → `http`, `.layer.ts` → `infrastructure`, anything else → `other`.
-Default service kinds, by class name suffix: `Repository`, `Adapter`, `Service`, else `context`.
-
-## Matching runtime spans
-
-Every node carries the span name it opens at runtime:
-
-| Node     | `spanName`                                                                                    |
-| -------- | --------------------------------------------------------------------------------------------- |
-| Method   | the literal of `Effect.fn('…')`/`Effect.withSpan('…')` in its body, else `<Service>.<method>` |
-| Use case | the literal of its `Effect.fn('…')`                                                           |
-| Program  | the literal of `fn('…')`/`withSpan('…')` in its initializer                                   |
-
-`programs` lists each span name once (a use case wins over a method, a method over a plain
-program), so `programs.find((p) => p.spanName === span.name)` maps a span to its node: `owner` is
-the service for methods, and `id` is the method id (`<Service>.<method>`), `usecase:<spanName>`
-or `program:<spanName>`. Spans with no match (HTTP, SQL, unnamed `Effect.fn`s) are not in the
-graph.
-
-## The JSON
-
-`file` is relative to the tsconfig directory, `line` is 1-based. Arrays are sorted.
+`ServiceMap.observe` records every layer your app builds: the service keys it provides, the ones
+it read while building (its dependencies, as they ran), how long it took and how it ended. Apply
+it last, around everything that provides layers, so it sees them all:
 
 ```ts
-interface ArchitectureGraph {
-  generatedAt: string; // ISO date
-  services: Array<{
-    id: string; // the class name
-    name: string;
-    kind: string; // repository | adapter | service | context, or a --kind
-    key: string; // 'app/Orders', or the class name
-    domain: string; // first directory under --root, or 'application'
-    file: string;
-    line: number;
-    methods: Array<{ id: string; name: string; spanName: string; file: string; line: number }>;
-    dependencies: Array<string>; // service names
-  }>;
-  useCases: Array<{
-    id: string; // usecase:<spanName>
-    name: string; // the exported variable
-    spanName: string;
-    domain: string;
-    file: string;
-    line: number;
-    dependencies: Array<string>; // service names
-    calls: Array<string>; // method ids
-  }>;
-  programs: Array<{
-    id: string;
-    name: string;
-    spanName: string;
-    domain: string;
-    group: string; // usecase, a service kind, or the group of its file
-    owner: string | null; // the service, for methods
-    file: string;
-    line: number;
-    dependencies?: Array<string>; // use cases only
-    calls?: Array<string>; // use cases only
-  }>;
-  edges: Array<{
-    kind: 'requires' | 'calls'; // requires: service → service, calls: method → method
-    from: string;
-    to: string;
-    sourceService: string;
-    targetService: string;
-    via?: string; // the local helper a call goes through
-  }>;
-  layerRoots: Array<{
-    id: string;
-    name: string;
-    services: Array<string>;
-    file: string;
-    line: number;
-  }>;
-  stats: {
-    services: number;
-    methods: number;
-    programs: number;
-    useCases: number;
-    useCaseCalls: number;
-    serviceDependencies: number;
-    methodCalls: number;
-  };
-}
+Layer.launch(HttpLive).pipe(
+  Effect.provide([Database.layer, DebugLayer]),
+  ServiceMap.observe,
+  NodeRuntime.runMain,
+);
 ```
 
-The package exports these types (`ArchitectureGraph`, `ArchitectureService`, …) for consumers.
+The dashboard and the MCP server read them; so can you, with `ServiceMap.builds`. Effect's own
+services (`effect/FileSystem`…) and the debug tools' are left out. A layer built without Effect's
+memo map, such as `Layer.succeed`, has no build of its own: its services show in the `context` of
+the builds that get them.
 
-### URLs and data
+It is no layer: whatever a layer provides, `Layer.build` replaces the memo map, which `observe`
+replaces for the effect it wraps. It works on Effect internals (a forked memo map asks its parent
+first; a service is read through the context's map): a release of Effect that changes either
+breaks it, and its tests.
 
-Mount it elsewhere with `makeLiveTelemetryHttpLayer({ path: '/admin/telemetry' })`. Under the
-path:
+## `Mcp`: the same data for agents
 
-| URL                       | What                                                                 |
-| ------------------------- | -------------------------------------------------------------------- |
-| `/`                       | The page.                                                            |
-| `/api/snapshot.json`      | Running and completed traces, operations and calls, from the store.  |
-| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.          |
-| `/mcp`                    | The MCP server, for agents ([below](#mcp-the-same-data-for-agents)). |
-| `/app/*`                  | The dashboard's modules and styles.                                  |
-| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.             |
+`Mcp.layer` serves an MCP server (Streamable HTTP) at `/mcp` on the debug server, over the
+dashboard's data. It requires what `Dashboard.layer` records (`DebugLayer` has both):
 
-Read the same data from code: `yield* (yield* LiveTelemetry.LiveTelemetry).snapshot`.
+```ts
+Effect.provide(Mcp.layer.pipe(Layer.provideMerge(Dashboard.layer)));
+```
 
-| Config                             | Default      | Effect                                                     |
-| ---------------------------------- | ------------ | ---------------------------------------------------------- |
-| `EFFECT_DEBUG_SERVICE_GRAPH`       |              | A JSON graph from `slayers-effect-graph` to draw.          |
-| `EFFECT_DEBUG_TRACE_LIMIT`         | `200`        | Completed traces kept (memory store).                      |
-| `EFFECT_DEBUG_COMPLETED_TRACE_TTL` | `30 minutes` | How long a completed trace is kept.                        |
-| `EFFECT_DEBUG_ACTIVE_TRACE_LIMIT`  | `1000`       | Running traces tracked.                                    |
-| `EFFECT_DEBUG_ACTIVE_TRACE_TTL`    | `5 minutes`  | A running trace silent this long is lost.                  |
-| `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`   | `5000`       | Spans, logs and events kept per trace.                     |
-| `EFFECT_DEBUG_ATTRIBUTE_LIMIT`     | `64`         | Attributes kept per span.                                  |
-| `EFFECT_DEBUG_VALUE_LENGTH_LIMIT`  | `4000`       | Characters kept per value.                                 |
-| `EFFECT_DEBUG_OPERATION_LIMIT`     | `1000`       | Span names counted for the runtime graph (4× that, calls). |
-| `EFFECT_DEBUG_LOG_LIMIT`           | `1000`       | Most recent logs kept, those outside any span included.    |
-
-The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`,
-`EFFECT_DEBUG_OPERATION_LIMIT` and `EFFECT_DEBUG_LOG_LIMIT` are the memory store's; another store
-decides what it keeps.
-
-### MCP: the same data, for agents
-
-`LiveTelemetryHttpLayer` also serves an MCP server (Streamable HTTP) at `/_debug/telemetry/mcp`.
-Nothing to add: the layers you already have serve it. Point your agent at it:
+Point your agent at it:
 
 ```json
 {
   "mcpServers": {
-    "my-app": { "type": "http", "url": "http://localhost:3000/_debug/telemetry/mcp" }
+    "my-app": { "type": "http", "url": "http://127.0.0.1:4242/mcp" }
   }
 }
 ```
@@ -338,9 +214,9 @@ then read. They answer in text an agent reads at once, with the ids the other to
 | `error_detail`  | One group by `fingerprint`: the full cause, and its latest trace, failed spans only.                                                                                   |
 | `get_metrics`   | The program's Effect metrics, as they are now.                                                                                                                         |
 
-The agent's requests stay out of the telemetry, like the dashboard's.
+The agent's requests stay out of the telemetry: the debug server is not traced.
 
-#### Events: the agent wakes up when the program fails
+### Events: the agent wakes up when the program fails
 
 The server offers [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md)
 (SEP-3415), by push (`events/stream`, no public URL needed) and poll. An agent subscribed to
@@ -369,6 +245,139 @@ With the memory store, `overview` warns the agent that a restart (a `--watch` re
 everything; give a persistent store ([below](#where-the-data-lives)) to keep it. A store says
 whether it is with `persistent` (`batched` stores are, unless `persistent: false`).
 
+## `slayers-effect-graph`: the services, from their types
+
+For the map of what has not run yet, generate it from your code with the `slayers-effect-graph`
+command this package ships, and point `EFFECT_DEBUG_SERVICE_GRAPH` at the file. The dashboard
+reloads it every 3 seconds, so `--watch` keeps it current.
+
+```sh
+pnpm add -D typescript@7.0.2   # the command's optional peer
+slayers-effect-graph -p tsconfig.json -o effect-graph.json --watch
+EFFECT_DEBUG_SERVICE_GRAPH=effect-graph.json node src/main.ts
+```
+
+The command reads your project without running it, with the TypeScript 7 checker
+(`typescript/unstable/sync`, which starts a `tsgo` process), and is an `effect/cli` program. The
+`typescript` peer is optional, only needed for the command, and pinned to `7.0.2` because that API
+is unstable.
+
+| Option                  | Meaning                                                                                                   |
+| ----------------------- | --------------------------------------------------------------------------------------------------------- |
+| `-p, --project <file>`  | The `tsconfig.json` to analyze. Its files are the input. Default `./tsconfig.json`.                       |
+| `-o, --out <file>`      | Where to write. Default: standard output.                                                                 |
+| `-f, --format <format>` | `json` (default), `mermaid` (a class diagram of the services) or `layers` (a flowchart of the layers).    |
+| `-r, --root <dir>`      | Analyze only files under `<dir>`. Default: the tsconfig directory.                                        |
+| `-x, --exclude <glob>`  | Skip files, relative to the tsconfig directory. Repeatable. `*.test.*` and `*.spec.*` are always skipped. |
+| `-w, --watch`           | Regenerate on change. Needs `--out`.                                                                      |
+
+From code, `@slayers/effect-debug/graph` exports `generate({ project, root, exclude })`, which
+returns the graph, `createGenerator(options)`, which keeps `tsgo` running between runs (call
+`generate({ changed, created, deleted })`, then `close()`), and `command`, the `effect/cli`
+command itself, to mount as a subcommand of your own CLI.
+
+#### What it finds
+
+It reads types, not names: no file or class naming convention is assumed.
+
+- **Services**: classes whose instance has a literal `key` and a `Service` shape
+  (`Context.Service`). Their **methods** are the properties of the shape that return an `Effect`,
+  located at their implementation (in `make`, or in the object `Layer.effect` builds).
+- **Layers**: every variable or static property typed `Layer<ROut, E, RIn>`: what it provides
+  (`ROut`), requires (`RIn`) and fails with (`E`), and the named layers it is built from. A
+  service requires what its layers require.
+- **Programs**: top-level declarations typed `Effect` or `(…) => Effect`, with the services their
+  type requires (`R`).
+- **Calls**: references the checker resolves to a method or a program, through imports, aliases
+  and the local helpers of a method (a call through a helper is a call of its caller).
+- **Span names**: the literal given to `Effect.fn('…')` or `Effect.withSpan('…')`, when the
+  checker resolves the call to `effect`'s own. A method without one has no span: `spanName` is
+  `null`.
+
+Services are named by their key, so the dashboard joins this graph with the layers it saw built.
+A library's services (`effect/FileSystem`) show by key in `requires`, without a node of their own.
+
+## The JSON
+
+`file` is relative to the tsconfig directory, `line` is 1-based. Arrays are sorted.
+
+```ts
+interface ArchitectureGraph {
+  version: 2;
+  generatedAt: string; // ISO date
+  services: Array<{
+    key: string; // 'app/Orders'
+    name: string; // the class
+    file: string;
+    line: number;
+    methods: Array<{
+      id: string; // '<key>#<method>'
+      name: string;
+      spanName: string | null;
+      calls: Array<string>; // method and program ids
+      file: string;
+      line: number;
+    }>;
+    requires: Array<string>; // service keys
+    layers: Array<string>; // ids of the layers providing it
+  }>;
+  programs: Array<{
+    id: string; // '<file>#<name>'
+    name: string;
+    spanName: string | null;
+    exported: boolean;
+    requires: Array<string>; // service keys, from its Effect's R
+    calls: Array<string>;
+    file: string;
+    line: number;
+  }>;
+  layers: Array<{
+    id: string; // 'Orders.layer', or the variable
+    provides: Array<string>;
+    requires: Array<string>;
+    errors: Array<string>;
+    uses: Array<string>; // layer ids it is built from
+    file: string;
+    line: number;
+  }>;
+  stats: { services: number; methods: number; programs: number; layers: number; calls: number };
+}
+```
+
+The package exports these types (`ArchitectureGraph`, `ArchitectureService`, …) for consumers.
+
+### URLs and data
+
+On the debug server:
+
+| URL                       | What                                                                                     |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `/`                       | The page.                                                                                |
+| `/api/snapshot.json`      | Running and completed traces, operations and calls from the store, and the layers built. |
+| `/api/service-graph.json` | The file of `EFFECT_DEBUG_SERVICE_GRAPH`, as is, or `null`.                              |
+| `/app/*`                  | The dashboard's modules and styles.                                                      |
+| `/effect@<version>/*`     | `effect`'s own modules, gzipped and cached as immutable.                                 |
+| `/mcp`                    | The MCP server, with `Mcp.layer` ([below](#mcp-the-same-data-for-agents)).               |
+
+Read the same data from code: `yield* (yield* Dashboard.LiveTelemetry).snapshot`.
+
+| Config                             | Default      | Effect                                                     |
+| ---------------------------------- | ------------ | ---------------------------------------------------------- |
+| `EFFECT_DEBUG_SERVICE_GRAPH`       |              | A JSON graph from `slayers-effect-graph` to draw.          |
+| `EFFECT_DEBUG_TRACE_LIMIT`         | `200`        | Completed traces kept (memory store).                      |
+| `EFFECT_DEBUG_COMPLETED_TRACE_TTL` | `30 minutes` | How long a completed trace is kept.                        |
+| `EFFECT_DEBUG_ACTIVE_TRACE_LIMIT`  | `1000`       | Running traces tracked.                                    |
+| `EFFECT_DEBUG_ACTIVE_TRACE_TTL`    | `5 minutes`  | A running trace silent this long is lost.                  |
+| `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`   | `5000`       | Spans, logs and events kept per trace.                     |
+| `EFFECT_DEBUG_ATTRIBUTE_LIMIT`     | `64`         | Attributes kept per span.                                  |
+| `EFFECT_DEBUG_VALUE_LENGTH_LIMIT`  | `4000`       | Characters kept per value.                                 |
+| `EFFECT_DEBUG_OPERATION_LIMIT`     | `1000`       | Span names counted for the runtime graph (4× that, calls). |
+| `EFFECT_DEBUG_LOG_LIMIT`           | `1000`       | Most recent logs kept, those outside any span included.    |
+
+The limits from `EFFECT_DEBUG_TRACE_LIMIT` to `EFFECT_DEBUG_TRACE_ENTRY_LIMIT`,
+`EFFECT_DEBUG_OPERATION_LIMIT` and `EFFECT_DEBUG_LOG_LIMIT` are the memory store's; another store
+decides what it keeps.
+
 ### Tail sampling
 
 Under [`@slayers/tail-sampling`](../tail-sampling), the dashboard keeps the traces your exporter
@@ -385,7 +394,7 @@ A trace still running shows in the dashboard until its root ends. This package d
 
 ### Where the data lives
 
-`LiveTelemetryLayer` turns every span, log and span event into a `TelemetryEntry` (plain JSON:
+`Dashboard.layer` turns every span, log and span event into a `TelemetryEntry` (plain JSON:
 `SpanStarted`, `LogWritten`, `SpanEnded`…) and hands it to a `TelemetryStore`. The dashboard asks
 the store for a snapshot each time it polls. The default store keeps everything in the memory of
 your process, bounded by the limits above: lost on restart, one per server instance.
@@ -394,7 +403,7 @@ To keep it elsewhere, give your own store:
 
 ```diff
 -Effect.provide(DebugLayer)
-+Effect.provide(makeDebugLayer(MyTelemetryStore))
++Effect.provide(makeDebugLayer(MyTelemetryStore)) // or Dashboard.make(MyTelemetryStore)
 ```
 
 A store has three members: `record(entry)`, called inside your requests, which must return at once,
@@ -414,9 +423,8 @@ const MyTelemetryStore = TelemetryStore.batched({
 `saveEntries` and `loadRecentEntries` are yours. `snapshotOf` rebuilds the traces and the runtime
 graph from the entries you read back. `record` only queues: the writes run on a background fiber,
 untraced. A full queue (`capacity`, 10 000 by default) drops new entries and a failed write loses
-its batch, both with a warning; your requests never wait or fail for the telemetry. The
-dashboard's own requests, and the traces the tail sampling drops, are removed before they are
-written. When `snapshot` fails, the data URL
+its batch, both with a warning; your requests never wait or fail for the telemetry. The traces
+the tail sampling drops are removed before they are written. When `snapshot` fails, the data URL
 answers 503 and the page keeps its last data with a "Reconnecting" badge.
 
 The demo saves its telemetry to PostgreSQL with Kysely, in about 80 lines:

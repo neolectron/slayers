@@ -4,8 +4,8 @@
  * through an import map. Nothing is bundled and nothing else is downloaded.
  */
 import { Config, Effect, FileSystem, Option, Path } from 'effect';
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
-import { dashboardAttribute } from '../internal/dashboard.ts';
+import { HttpServerRequest, HttpServerResponse } from 'effect/http';
+import { DebugServer } from '../internal/debugServer.ts';
 import { LiveTelemetry } from '../internal/liveTelemetryService.ts';
 
 interface Asset {
@@ -168,181 +168,169 @@ ${options.preload.map((url) => `    <link rel="modulepreload" href="${url}" />`)
   </body>
 </html>`;
 
-export interface DashboardOptions {
-  readonly path: `/${string}`;
-}
+/** The dashboard is the root of the debug server: its page at `/`, its data under `/api`. */
+const base = '';
 
-/** Registers the dashboard routes on the `HttpRouter`. */
-export const addDashboardRoutes = ({ path: base }: DashboardOptions) =>
-  Effect.gen(function* () {
-    const router = yield* HttpRouter.HttpRouter;
-    const telemetry = yield* LiveTelemetry;
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const effectPackage = yield* loadEffectPackage(base);
-    const appDirectory = path.resolve(
-      yield* path.fromFileUrl(new URL('./client', import.meta.url)),
-    );
-    const serviceGraphFile = yield* Config.String('EFFECT_DEBUG_SERVICE_GRAPH').pipe(Config.option);
-    const effectPrefix: `/${string}` = `${base}/effect@${effectPackage.version}/`;
-    const appPrefix: `/${string}` = `${base}/app/`;
-    const markDashboard = Effect.annotateCurrentSpan(dashboardAttribute, true);
+/** Registers the dashboard routes on the debug server. */
+export const addDashboardRoutes = Effect.gen(function* () {
+  const { router } = yield* DebugServer;
+  const telemetry = yield* LiveTelemetry;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const effectPackage = yield* loadEffectPackage(base);
+  const appDirectory = path.resolve(yield* path.fromFileUrl(new URL('./client', import.meta.url)));
+  const serviceGraphFile = yield* Config.String('EFFECT_DEBUG_SERVICE_GRAPH').pipe(Config.option);
+  const effectPrefix: `/${string}` = `${base}/effect@${effectPackage.version}/`;
+  const appPrefix: `/${string}` = `${base}/app/`;
 
-    /** A file under `directory`, or nothing when `relative` escapes it or does not exist. */
-    const fileIn = (directory: string, relative: string) => {
-      const file = path.resolve(directory, relative);
-      return file.startsWith(directory + path.sep) ? file : undefined;
-    };
+  /** A file under `directory`, or nothing when `relative` escapes it or does not exist. */
+  const fileIn = (directory: string, relative: string) => {
+    const file = path.resolve(directory, relative);
+    return file.startsWith(directory + path.sep) ? file : undefined;
+  };
 
-    /**
-     * The client is TypeScript in the sources and JavaScript in `dist`. A browser only takes
-     * JavaScript, so a `.ts` file is served with its types stripped, whether it was asked for by
-     * name (`./api.ts`, as the sources import it) or as the `.js` the page asks for (`main.js`).
-     */
-    const readApp = (relative: string) =>
-      Effect.gen(function* () {
-        const file = fileIn(appDirectory, relative);
-        if (file === undefined) return undefined;
-        const typescript = file.endsWith('.js') ? `${file.slice(0, -'.js'.length)}.ts` : file;
-        if (yield* fs.exists(file)) {
-          const source = yield* fs.readFileString(file);
-          return file.endsWith('.ts') ? yield* stripTypes(source) : source;
-        }
-        if (typescript !== file && (yield* fs.exists(typescript))) {
-          return yield* stripTypes(yield* fs.readFileString(typescript));
-        }
-        return undefined;
-      }).pipe(Effect.orElseSucceed(() => undefined));
-
-    const readEffect = (relative: string) =>
-      Effect.gen(function* () {
-        const file = fileIn(effectPackage.dist, relative);
-        return file === undefined ? undefined : yield* fs.readFile(file);
-      }).pipe(Effect.orElseSucceed(() => undefined));
-
-    const assets = new Map<string, Asset>();
-    const asset = (url: string, load: Effect.Effect<Uint8Array | undefined>, cache: boolean) =>
-      Effect.gen(function* () {
-        const cached = assets.get(url);
-        if (cached !== undefined) return cached;
-        const body = yield* load;
-        if (body === undefined) return undefined;
-        const extension = url.slice(url.lastIndexOf('.'));
-        const loaded: Asset = {
-          body,
-          gzip: body.byteLength > 1024 ? yield* gzip(body) : undefined,
-          contentType: contentTypes[extension] ?? 'application/octet-stream',
-        };
-        if (cache) assets.set(url, loaded);
-        return loaded;
-      });
-
-    const loadUrl = (url: string): Effect.Effect<Uint8Array | undefined> => {
-      if (url.startsWith(effectPrefix)) return readEffect(url.slice(effectPrefix.length));
-      if (url.startsWith(appPrefix)) {
-        return readApp(url.slice(appPrefix.length)).pipe(
-          Effect.map((source) =>
-            source === undefined ? undefined : new TextEncoder().encode(source),
-          ),
-        );
+  /**
+   * The client is TypeScript in the sources and JavaScript in `dist`. A browser only takes
+   * JavaScript, so a `.ts` file is served with its types stripped, whether it was asked for by
+   * name (`./api.ts`, as the sources import it) or as the `.js` the page asks for (`main.js`).
+   */
+  const readApp = (relative: string) =>
+    Effect.gen(function* () {
+      const file = fileIn(appDirectory, relative);
+      if (file === undefined) return undefined;
+      const typescript = file.endsWith('.js') ? `${file.slice(0, -'.js'.length)}.ts` : file;
+      if (yield* fs.exists(file)) {
+        const source = yield* fs.readFileString(file);
+        return file.endsWith('.ts') ? yield* stripTypes(source) : source;
       }
-      return Effect.undefined;
-    };
+      if (typescript !== file && (yield* fs.exists(typescript))) {
+        return yield* stripTypes(yield* fs.readFileString(typescript));
+      }
+      return undefined;
+    }).pipe(Effect.orElseSucceed(() => undefined));
 
-    /**
-     * As the browser resolves it: a relative import is a URL next to its importer, as written,
-     * and a bare one goes through the import map, which holds exactly the bare specifiers seen.
-     */
-    const imports: Record<string, string> = {};
-    const resolveSpecifier = (specifier: string, parent: string) => {
-      if (specifier.startsWith('.'))
-        return new URL(specifier, `http://dashboard${parent}`).pathname;
-      const url = effectPackage.resolve(specifier);
-      if (url !== undefined) imports[specifier] = url;
-      return url;
-    };
+  const readEffect = (relative: string) =>
+    Effect.gen(function* () {
+      const file = fileIn(effectPackage.dist, relative);
+      return file === undefined ? undefined : yield* fs.readFile(file);
+    }).pipe(Effect.orElseSucceed(() => undefined));
 
-    const preload = yield* moduleGraph(
-      [`${appPrefix}main.js`],
-      (url) =>
-        loadUrl(url).pipe(
-          Effect.map((body) => (body === undefined ? undefined : new TextDecoder().decode(body))),
+  const assets = new Map<string, Asset>();
+  const asset = (url: string, load: Effect.Effect<Uint8Array | undefined>, cache: boolean) =>
+    Effect.gen(function* () {
+      const cached = assets.get(url);
+      if (cached !== undefined) return cached;
+      const body = yield* load;
+      if (body === undefined) return undefined;
+      const extension = url.slice(url.lastIndexOf('.'));
+      const loaded: Asset = {
+        body,
+        gzip: body.byteLength > 1024 ? yield* gzip(body) : undefined,
+        contentType: contentTypes[extension] ?? 'application/octet-stream',
+      };
+      if (cache) assets.set(url, loaded);
+      return loaded;
+    });
+
+  const loadUrl = (url: string): Effect.Effect<Uint8Array | undefined> => {
+    if (url.startsWith(effectPrefix)) return readEffect(url.slice(effectPrefix.length));
+    if (url.startsWith(appPrefix)) {
+      return readApp(url.slice(appPrefix.length)).pipe(
+        Effect.map((source) =>
+          source === undefined ? undefined : new TextEncoder().encode(source),
         ),
-      resolveSpecifier,
-    );
-    const page = html({ base, imports, preload });
+      );
+    }
+    return Effect.undefined;
+  };
 
-    const respond = (load: (url: string) => Effect.Effect<Asset | undefined>, immutable: boolean) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const url = new URL(request.url, 'http://dashboard').pathname;
-        const found = yield* load(url);
-        if (found === undefined) return HttpServerResponse.empty({ status: 404 });
-        const acceptsGzip = (request.headers['accept-encoding'] ?? '').includes('gzip');
-        const headers = {
-          'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-          vary: 'accept-encoding',
-          ...(acceptsGzip && found.gzip !== undefined ? { 'content-encoding': 'gzip' } : {}),
-        };
-        return HttpServerResponse.uint8Array(
-          acceptsGzip && found.gzip !== undefined ? found.gzip : found.body,
-          { contentType: found.contentType, headers },
-        );
-      }).pipe(Effect.tap(() => markDashboard));
+  /**
+   * As the browser resolves it: a relative import is a URL next to its importer, as written,
+   * and a bare one goes through the import map, which holds exactly the bare specifiers seen.
+   */
+  const imports: Record<string, string> = {};
+  const resolveSpecifier = (specifier: string, parent: string) => {
+    if (specifier.startsWith('.')) return new URL(specifier, `http://dashboard${parent}`).pathname;
+    const url = effectPackage.resolve(specifier);
+    if (url !== undefined) imports[specifier] = url;
+    return url;
+  };
 
-    yield* router.add(
-      'GET',
-      base,
-      markDashboard.pipe(
-        Effect.as(
-          HttpServerResponse.html(page).pipe(
-            HttpServerResponse.setHeaders({ 'cache-control': 'no-store' }),
-          ),
+  const preload = yield* moduleGraph(
+    [`${appPrefix}main.js`],
+    (url) =>
+      loadUrl(url).pipe(
+        Effect.map((body) => (body === undefined ? undefined : new TextDecoder().decode(body))),
+      ),
+    resolveSpecifier,
+  );
+  const page = html({ base, imports, preload });
+
+  const respond = (load: (url: string) => Effect.Effect<Asset | undefined>, immutable: boolean) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const url = new URL(request.url, 'http://dashboard').pathname;
+      const found = yield* load(url);
+      if (found === undefined) return HttpServerResponse.empty({ status: 404 });
+      const acceptsGzip = (request.headers['accept-encoding'] ?? '').includes('gzip');
+      const headers = {
+        'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+        vary: 'accept-encoding',
+        ...(acceptsGzip && found.gzip !== undefined ? { 'content-encoding': 'gzip' } : {}),
+      };
+      return HttpServerResponse.uint8Array(
+        acceptsGzip && found.gzip !== undefined ? found.gzip : found.body,
+        { contentType: found.contentType, headers },
+      );
+    });
+
+  yield* router.add(
+    'GET',
+    '/',
+    HttpServerResponse.html(page).pipe(
+      HttpServerResponse.setHeaders({ 'cache-control': 'no-store' }),
+    ),
+  );
+  yield* router.add(
+    'GET',
+    `${effectPrefix}*`,
+    respond((url) => asset(url, loadUrl(url), true), true),
+  );
+  // Client files are read again on each request, so editing them only takes a reload.
+  yield* router.add(
+    'GET',
+    `${appPrefix}*`,
+    respond((url) => asset(url, loadUrl(url), false), false),
+  );
+  yield* router.add(
+    'GET',
+    `${base}/api/snapshot.json`,
+    telemetry.snapshot.pipe(
+      Effect.map((snapshot) =>
+        HttpServerResponse.jsonUnsafe(snapshot, { headers: { 'cache-control': 'no-store' } }),
+      ),
+      // The dashboard keeps its last data and shows "Reconnecting" until the store answers.
+      Effect.catchTag('TelemetryStoreError', (error) =>
+        Effect.logWarning('Telemetry store unavailable', error.cause).pipe(
+          Effect.as(HttpServerResponse.empty({ status: 503 })),
         ),
       ),
-    );
-    yield* router.add(
-      'GET',
-      `${effectPrefix}*`,
-      respond((url) => asset(url, loadUrl(url), true), true),
-    );
-    // Client files are read again on each request, so editing them only takes a reload.
-    yield* router.add(
-      'GET',
-      `${appPrefix}*`,
-      respond((url) => asset(url, loadUrl(url), false), false),
-    );
-    yield* router.add(
-      'GET',
-      `${base}/api/snapshot.json`,
-      markDashboard.pipe(
-        Effect.andThen(telemetry.snapshot),
-        Effect.map((snapshot) =>
-          HttpServerResponse.jsonUnsafe(snapshot, { headers: { 'cache-control': 'no-store' } }),
-        ),
-        // The dashboard keeps its last data and shows "Reconnecting" until the store answers.
-        Effect.catchTag('TelemetryStoreError', (error) =>
-          Effect.logWarning('Telemetry store unavailable', error.cause).pipe(
-            Effect.as(HttpServerResponse.empty({ status: 503 })),
-          ),
-        ),
-      ),
-    );
-    yield* router.add(
-      'GET',
-      `${base}/api/service-graph.json`,
-      Effect.gen(function* () {
-        yield* markDashboard;
-        if (Option.isNone(serviceGraphFile)) return HttpServerResponse.jsonUnsafe(null);
-        const graph = yield* fs.readFileString(serviceGraphFile.value).pipe(Effect.option);
-        return Option.match(graph, {
-          onNone: () => HttpServerResponse.jsonUnsafe(null),
-          onSome: (text) =>
-            HttpServerResponse.text(text, {
-              contentType: 'application/json',
-              headers: { 'cache-control': 'no-store' },
-            }),
-        });
-      }),
-    );
-  });
+    ),
+  );
+  yield* router.add(
+    'GET',
+    `${base}/api/service-graph.json`,
+    Effect.gen(function* () {
+      if (Option.isNone(serviceGraphFile)) return HttpServerResponse.jsonUnsafe(null);
+      const graph = yield* fs.readFileString(serviceGraphFile.value).pipe(Effect.option);
+      return Option.match(graph, {
+        onNone: () => HttpServerResponse.jsonUnsafe(null),
+        onSome: (text) =>
+          HttpServerResponse.text(text, {
+            contentType: 'application/json',
+            headers: { 'cache-control': 'no-store' },
+          }),
+      });
+    }),
+  );
+});

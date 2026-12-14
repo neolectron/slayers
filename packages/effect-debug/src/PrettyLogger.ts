@@ -440,7 +440,7 @@ const makePrettySink = (state: DevTreeState, flushMs: number) => {
  * dashboard's, so both show the same traces. Configured by `EFFECT_DEBUG_TERMINAL_ATTRIBUTES`,
  * `EFFECT_DEBUG_TERMINAL_PATTERN`, `EFFECT_DEBUG_TERMINAL_FLUSH` (default five seconds: a trace
  * still running after that prints what it has so far, then again as it goes) and `FORCE_COLOR`;
- * the dashboard's own requests are left out unless `EFFECT_DEBUG_DASHBOARD_TRACES`.
+ * the debug server's own requests are never traced.
  */
 export const makePrettyLoggerLayer = (write: PrettySpanWriter = writeToConsole) =>
   captureInto(

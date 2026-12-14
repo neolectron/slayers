@@ -4,12 +4,12 @@
 
 Small focused packages for [Effect](https://effect.website). Each one is a service or a layer you drop into your program. Extracted from real working production apps.
 
-| Package                                            | What you get                                                                                                                                    |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live telemetry dashboard, an MCP server for agents, quiet HTTP error logging, and a CLI that maps your services. |
-| [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                                              |
-| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                                          |
-| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                                                  |
+| Package                                            | What you get                                                                                                           |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live dashboard and an MCP server for your agent, and a map of your services and layers. |
+| [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                     |
+| [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                 |
+| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                         |
 
 ## Effect-debug
 
@@ -24,24 +24,32 @@ Help you and your agent observe and **debug Effect apps while building**.
 ![The live telemetry dashboard](docs/live-telemetry.png)
 
 ```diff
-+import { DebugLayer, LiveTelemetry } from '@slayers/effect-debug';
++import { DebugLayer, ServiceMap } from '@slayers/effect-debug';
 
- const Routes = Layer.mergeAll(
-   MyRoutes,
-+  LiveTelemetry.LiveTelemetryHttpLayer, // the dashboard, at /_debug/telemetry
- );
-
- const HttpLive = HttpRouter.serve(Routes).pipe(
+ const HttpLive = HttpRouter.serve(MyRoutes).pipe(
    Layer.provide(NodeHttpServer.layer(createServer, { port: 3000 })),
  );
 
  Layer.launch(HttpLive).pipe(
-+  Effect.provide(DebugLayer), // span trees in the terminal, and the data the dashboard shows
++  Effect.provide(DebugLayer), // span trees in the terminal, the dashboard and the MCP server
++  ServiceMap.observe, // last: the services show up as their layers build, before any request
    NodeRuntime.runMain,
  );
 ```
 
-**For your coding agent**, the same layer serves an MCP server at `/_debug/telemetry/mcp`: tools to search traces, logs, grouped errors and metrics, and [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) that wake the agent with the whole trace and stack as soon as a request fails, see [how](packages/effect-debug/README.md#mcp-the-same-data-for-agents).
+The dashboard runs on a port of its own, apart from your routes: http://127.0.0.1:4242 (`EFFECT_DEBUG_PORT`).
+Each piece is a layer of its own if you want only one: `PrettyLogger.PrettyLoggerLayer`, `Dashboard.layer`, `Mcp.layer`.
+
+**Your app, revealed as it runs.** Columns come from your span names (`app.orders.repo.find` → `app.orders`), HTTP handlers get their own. The eye button shows every service discovered so far: from the layers built at startup, then from every span.
+
+**Map what hasn't run yet.** `slayers-effect-graph` reads your services, layers and calls from the TypeScript checker, no naming conventions:
+
+```sh
+slayers-effect-graph -p tsconfig.json -o effect-graph.json --watch
+EFFECT_DEBUG_SERVICE_GRAPH=effect-graph.json node src/main.ts
+```
+
+**For your coding agent**, `Mcp.layer` serves an MCP server at http://127.0.0.1:4242/mcp, next to the dashboard: tools to search traces, logs, grouped errors and metrics, and [MCP Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) that wake the agent with the whole trace and stack as soon as a request fails, see [how](packages/effect-debug/README.md#mcp-the-same-data-for-agents).
 
 Bring your own storage layer to persist traces and logs if your app kills or reloads, see [how](packages/effect-debug/README.md#where-the-data-lives).
 

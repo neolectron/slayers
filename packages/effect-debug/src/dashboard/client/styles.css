@@ -1020,6 +1020,69 @@ button {
 .zoom-toolbar [popovertarget='hidden-menu'] {
   anchor-name: --hidden-menu;
 }
+.zoom-toolbar [popovertarget='grouping-menu'] {
+  anchor-name: --grouping-menu;
+}
+.zoom-toolbar .btn[aria-pressed='true'],
+.zoom-toolbar .btn.customized {
+  border-color: color-mix(in oklab, var(--primary) 45%, transparent);
+  background: var(--accent);
+}
+.grouping-menu {
+  position-anchor: --grouping-menu;
+  inset: auto;
+  top: calc(anchor(bottom) + 4px);
+  right: anchor(right);
+  width: 340px;
+}
+.grouping-help {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.grouping-help code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.grouping-label {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+.grouping-depth {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.grouping-depth .grouping-label {
+  margin-right: auto;
+}
+.grouping-depth .btn {
+  width: 28px;
+  padding: 0;
+}
+.grouping-rule {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr auto;
+  align-items: center;
+  gap: 6px;
+}
+.grouping-rule .input {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--input, var(--border));
+  border-radius: 8px;
+  outline: none;
+  background: var(--background);
+  color: inherit;
+  font-size: 12px;
+}
+.grouping-rule .input:focus-visible {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent);
+}
 .zoom-slider {
   width: 96px;
 }
@@ -1094,6 +1157,10 @@ button {
   stroke: var(--foreground);
   stroke-width: 2.5;
   opacity: 1;
+}
+.edge.dormant path {
+  stroke-dasharray: 4 4;
+  opacity: calc(var(--edge-opacity) * 0.6);
 }
 .edge-dot {
   fill: var(--foreground);
@@ -1224,6 +1291,17 @@ button {
     0 0 0 2px var(--background),
     0 0 0 3px color-mix(in oklab, var(--primary) 30%, transparent);
   scale: 1.04;
+}
+/* Revealed but not in the trace on screen: present, under the trace. */
+.node.dormant {
+  border-style: dashed;
+  background: transparent;
+  box-shadow: none;
+  opacity: 0.55;
+}
+.node.dormant:hover,
+.node.dormant.highlighted {
+  opacity: 1;
 }
 /* `node-enter` stays first, so starting and ending a shake does not replay the entrance. */
 .node[data-shaking] {
