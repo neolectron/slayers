@@ -11,10 +11,14 @@ import {
   type ReplayTimelineMarker,
   type TelemetrySpan,
   type TelemetryTrace,
+  durationToneOf,
   edgePlayback,
+  errorOriginOf,
+  failureLabelOf,
   formatClock,
   formatDuration,
   handlersLane,
+  hueOf,
   laneDragLayout,
   logCountOf,
   markerReached,
@@ -99,6 +103,11 @@ const traceMeta = (trace: TelemetryTrace) => {
     formatClock(trace.startedAt),
   ];
 };
+
+/** A column's color, the same in its lane, its nodes, the waterfall and the anatomy bar. */
+const columnStyle = (column: string | undefined) => ({
+  '--column-hue': column === undefined ? undefined : String(hueOf(column)),
+});
 
 const separated = (h: H, parts: ReadonlyArray<string>) =>
   parts.flatMap((part, index) =>
@@ -204,6 +213,46 @@ export const header = (h: H, model: DashboardModel, derived: Derived) =>
     ),
   );
 
+/** Each column's share of the trace's own time, one segment each, largest first. */
+const anatomyBar = (h: H, derived: Derived) =>
+  derived.anatomy.length > 0 &&
+  h.div
+    .class('anatomy')
+    .attrs({ role: 'img', 'aria-label': 'Where the time went, by column', 'data-anatomy': '' })
+    .children(
+      derived.anatomy.map((part) =>
+        h.span
+          .key(part.column)
+          .class('anatomy-part')
+          .style({ ...columnStyle(part.column), flexGrow: String(Math.max(part.share, 0.01)) })
+          .attrs({
+            title: `${part.column}: ${formatDuration(part.ms)} (${Math.round(part.share * 100)}%)`,
+            'data-anatomy-column': part.column,
+          }),
+      ),
+    );
+
+/** Where the trace broke: one click selects that span and opens its cause. */
+const errorCallout = (h: H, derived: Derived) => {
+  const origin = derived.errorOrigin;
+  if (origin === undefined) return null;
+  const label = failureLabelOf(origin.failure) ?? 'Failed';
+  return h.button
+    .class('error-callout')
+    .attrs({
+      type: 'button',
+      title: 'Show where it failed',
+      'data-error-origin': origin.spanId,
+    })
+    .on('click', Msg.ClickedErrorOrigin({ spanId: origin.spanId }))
+    .children(
+      icon(h, 'circleX', { size: 14 }),
+      h.span.children('Failed in '),
+      h.span.class('mono', 'truncate').children(origin.name),
+      h.span.class('badge', 'destructive', 'mono').children(label),
+    );
+};
+
 export const traceToolbar = (h: H, derived: Derived, search: View.Input<Msg, never>) => {
   const trace = derived.trace;
   return h.section.class('trace-toolbar').children(
@@ -216,9 +265,16 @@ export const traceToolbar = (h: H, derived: Derived, search: View.Input<Msg, nev
         h.div
           .class('trace-description')
           .children(
-            trace ? separated(h, traceMeta(trace)) : 'New traces auto-play when they complete.',
+            trace
+              ? separated(h, [
+                  ...traceMeta(trace),
+                  `${derived.anatomy.length} column${derived.anatomy.length === 1 ? '' : 's'}`,
+                ])
+              : 'New traces auto-play when they complete.',
           ),
+        anatomyBar(h, derived),
       ),
+      errorCallout(h, derived),
       trace &&
         (trace.status === 'failure'
           ? badge(h, 'destructive', 'Error')
@@ -352,53 +408,71 @@ const replayBar = (
   );
 };
 
+/** What a row opens: the cause it failed with, then its logs. */
 const spanLogs = (h: H, span: TelemetrySpan) =>
   h.div
     .key(`${span.spanId}:logs`)
     .class('span-logs')
     .attr('data-span-logs', span.spanId)
     .children(
-      h.div
-        .class('span-logs-header')
-        .children(
-          h.span.class('span-logs-title').children('Span logs'),
-          badge(h, 'secondary', String(span.logs?.length ?? 0)),
-        ),
-      h.div.class('span-logs-list').children(
-        (span.logs ?? []).map((log) =>
-          h.div
-            .key(log.id)
-            .class('log-row')
-            .children(
-              h.span.class('mono', 'muted', 'tabular').children(formatClock(log.timestamp)),
-              h.span
-                .class(
-                  'badge',
-                  'mono',
-                  'log-level',
-                  logLevelClass(log.level) === 'level-error' ? 'destructive' : 'outline',
-                )
-                .children(log.level),
-              h.div
-                .class('log-details')
-                .children(
-                  h.span.class('mono', 'log-message').children(log.message),
-                  Object.keys(log.annotations).length > 0 &&
-                    h.div
-                      .class('log-annotations')
-                      .children(
-                        Object.entries(log.annotations).map(([name, value]) =>
-                          h.span
-                            .key(name)
-                            .class('badge', 'secondary', 'mono', 'annotation')
-                            .children(`${name}=${value}`),
+      span.failure?.cause !== undefined &&
+        h.div
+          .class('span-failure')
+          .attr('data-span-failure', span.spanId)
+          .children(
+            h.div
+              .class('span-logs-header')
+              .children(
+                h.span.class('span-logs-title').children('Cause'),
+                h.span
+                  .class('badge', 'destructive', 'mono')
+                  .children(failureLabelOf(span.failure) ?? 'Failed'),
+              ),
+            h.pre.class('log-cause').children(span.failure.cause),
+          ),
+      (span.logs?.length ?? 0) > 0 && [
+        h.div
+          .class('span-logs-header')
+          .children(
+            h.span.class('span-logs-title').children('Span logs'),
+            badge(h, 'secondary', String(span.logs?.length ?? 0)),
+          ),
+        h.div.class('span-logs-list').children(
+          (span.logs ?? []).map((log) =>
+            h.div
+              .key(log.id)
+              .class('log-row')
+              .children(
+                h.span.class('mono', 'muted', 'tabular').children(formatClock(log.timestamp)),
+                h.span
+                  .class(
+                    'badge',
+                    'mono',
+                    'log-level',
+                    logLevelClass(log.level) === 'level-error' ? 'destructive' : 'outline',
+                  )
+                  .children(log.level),
+                h.div
+                  .class('log-details')
+                  .children(
+                    h.span.class('mono', 'log-message').children(log.message),
+                    Object.keys(log.annotations).length > 0 &&
+                      h.div
+                        .class('log-annotations')
+                        .children(
+                          Object.entries(log.annotations).map(([name, value]) =>
+                            h.span
+                              .key(name)
+                              .class('badge', 'secondary', 'mono', 'annotation')
+                              .children(`${name}=${value}`),
+                          ),
                         ),
-                      ),
-                  log.cause !== undefined && h.pre.class('log-cause').children(log.cause),
-                ),
-            ),
+                    log.cause !== undefined && h.pre.class('log-cause').children(log.cause),
+                  ),
+              ),
+          ),
         ),
-      ),
+      ],
     );
 
 const spanRow = (
@@ -416,14 +490,21 @@ const spanRow = (
   const completion = spanCompletionStatus(span, playback);
   const running = replay.runningSpanIds.has(span.spanId);
   const logs = span.logs?.length ?? 0;
-  const open = replay.openedSpanId === span.spanId && logs > 0;
+  // A row opens on its logs, or on the cause it failed with.
+  const details = logs > 0 || span.failure?.cause !== undefined;
+  const open = replay.openedSpanId === span.spanId && details;
+  const origin = derived.errorOrigin?.spanId === span.spanId;
+  const failure = failureLabelOf(span.failure);
+  const duration = span.durationMs ?? 0;
+  const selfTime = derived.selfTimes.get(span.spanId) ?? duration;
   const geometry = spanBarGeometry(span, trace);
   const depth = spanDepth(span, derived.spansById);
   const status = running ? 'running' : (completion ?? 'pending');
   return [
     h.div
       .key(span.spanId)
-      .class('span-row')
+      .class('span-row', origin && 'origin')
+      .style(columnStyle(derived.columnOfSpan(span.spanId)))
       .children(
         h.button
           .class('btn', 'ghost', 'eye')
@@ -447,13 +528,13 @@ const spanRow = (
           )
           .attrs({
             type: 'button',
-            'aria-disabled': logs > 0 ? undefined : 'true',
-            'aria-expanded': logs > 0 ? (open ? 'true' : 'false') : undefined,
+            'aria-disabled': details ? undefined : 'true',
+            'aria-expanded': details ? (open ? 'true' : 'false') : undefined,
             'aria-keyshortcuts': 'ArrowUp ArrowDown Enter',
             'data-span-id': span.spanId,
             'data-span-replay-status': status,
           })
-          .on('click', logs > 0 ? Msg.ToggledSpanLogs({ spanId: span.spanId }) : () => undefined)
+          .on('click', details ? Msg.ToggledSpanLogs({ spanId: span.spanId }) : () => undefined)
           .on('pointerenter', Msg.HoveredSpan({ spanId: span.spanId }))
           .on('pointerleave', Msg.HoveredSpan({ spanId: null }))
           .on('focus', Msg.FocusedSpan({ spanId: span.spanId }))
@@ -463,7 +544,7 @@ const spanRow = (
             ({ key }) => {
               if (key === 'ArrowDown') return Msg.MovedSpanFocus({ direction: 1 });
               if (key === 'ArrowUp') return Msg.MovedSpanFocus({ direction: -1 });
-              if ((key === 'Enter' || key === ' ') && logs > 0) {
+              if ((key === 'Enter' || key === ' ') && details) {
                 return Msg.ToggledSpanLogs({ spanId: span.spanId });
               }
               return undefined;
@@ -477,6 +558,13 @@ const spanRow = (
               .children(
                 statusIcon(h, running ? 'running' : completion, span.name, 14),
                 h.span.class('mono', 'truncate').children(span.name),
+                origin &&
+                  h.span
+                    .class('badge', 'destructive', 'origin-chip')
+                    .attrs({ title: 'Where the trace broke', 'data-origin-chip': '' })
+                    .children('origin'),
+                failure !== undefined &&
+                  h.span.class('badge', 'outline', 'mono', 'failure-tag').children(failure),
               ),
             h.span.class('cell-bar').children(
               h.span
@@ -492,11 +580,15 @@ const spanRow = (
                 ),
             ),
             h.span
-              .class('cell-duration', 'mono', 'muted', 'tabular')
-              .children(formatDuration(span.durationMs ?? 0)),
+              .class('cell-duration', 'mono', 'tabular', `tone-${durationToneOf(duration)}`)
+              .attrs({
+                title: `${formatDuration(duration)} in all, ${formatDuration(selfTime)} of its own`,
+                'data-self-ms': selfTime.toFixed(3),
+              })
+              .children(formatDuration(duration)),
             h.span.class('cell-logs').children(
-              logs > 0 && [
-                h.span.class('badge', 'secondary', 'count').children(String(logs)),
+              details && [
+                logs > 0 && h.span.class('badge', 'secondary', 'count').children(String(logs)),
                 icon(h, 'chevronDown', {
                   size: 14,
                   className: open ? 'chevron open' : 'chevron',
@@ -558,6 +650,7 @@ const nodeCard = (h: H, model: DashboardModel, derived: Derived, frame: Frame, n
       highlighted && 'highlighted',
       dormant && 'dormant',
     )
+    .style(columnStyle(node.group))
     .attrs({
       'data-node-id': node.id,
       'data-dormant': dormant ? '' : undefined,
@@ -673,7 +766,10 @@ const lane = (
     .key(group)
     .class('lane', dragging && 'dragging', drag !== null && !dragging && 'making-room')
     .attrs({ 'data-lane-group': group, 'data-category-column': group })
-    .style({ transform: translate === undefined ? undefined : `translateX(${translate}px)` })
+    .style({
+      ...columnStyle(group),
+      transform: translate === undefined ? undefined : `translateX(${translate}px)`,
+    })
     .children(
       h.div.class('lane-header').children(
         h.div.class('lane-heading').children(
@@ -1116,9 +1212,20 @@ export const traceList = (
                         trace.name,
                         14,
                       ),
-                      h.span.class('mono', 'truncate').children(trace.name),
+                      h.span.class('mono', 'truncate', 'trace-name').children(trace.name),
                     ),
-                  h.div.class('trace-row-meta').children(separated(h, traceMeta(trace))),
+                  h.div
+                    .class('trace-row-meta')
+                    .children(
+                      h.span
+                        .class('duration-pill', 'mono', `tone-${durationToneOf(trace.durationMs)}`)
+                        .children(formatDuration(trace.durationMs)),
+                      separated(h, traceMeta(trace).slice(1)),
+                      trace.status === 'failure' &&
+                        h.span
+                          .class('badge', 'outline', 'mono', 'failure-tag')
+                          .children(failureLabelOf(errorOriginOf(trace)?.failure) ?? 'Failed'),
+                    ),
                 ),
               icon(h, 'play', { size: 14, className: 'muted' }),
             ),

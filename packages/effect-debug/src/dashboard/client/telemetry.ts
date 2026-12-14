@@ -25,9 +25,18 @@ export interface TelemetrySpan {
   readonly attributes: Readonly<Record<string, string | number | boolean>>;
   readonly durationMs?: number;
   readonly status?: Status;
+  /** Why it failed: an expected error (with its `_tag`), a defect or an interruption. */
+  readonly failure?: SpanFailure;
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly logs?: ReadonlyArray<TelemetryLog>;
+}
+
+export interface SpanFailure {
+  readonly kind: 'error' | 'defect' | 'interruption';
+  readonly tag?: string;
+  /** As `Cause.pretty` prints it, stack included. */
+  readonly cause?: string;
 }
 
 export interface TelemetryTrace {
@@ -286,6 +295,92 @@ export const replayVisualDurationMs = (
 ) => (reduceMotion ? 1 : Math.min(30_000, Math.max(6_000, traceDurationMs)) / playbackSpeed);
 
 // --- Formatting and constants -------------------------------------------------------------------
+
+/** A stable hue (0–359) for a column name: the same column has the same color everywhere. */
+export const hueOf = (name: string) => {
+  let hash = 2166136261;
+  for (let index = 0; index < name.length; index++) {
+    hash ^= name.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  // Golden-angle steps spread close hashes apart.
+  return Math.round(((hash >>> 0) % 360) * 137.508) % 360;
+};
+
+/** How a duration reads: `slow` from 1 s, `warn` from 250 ms. */
+export const durationToneOf = (durationMs: number) =>
+  durationMs >= 1000 ? 'slow' : durationMs >= 250 ? 'warn' : 'normal';
+
+/** What failed, in a few words: the error's tag, `Defect` or `Interrupted`. */
+export const failureLabelOf = (failure: SpanFailure | undefined) =>
+  failure === undefined
+    ? undefined
+    : failure.kind === 'error'
+      ? (failure.tag ?? 'Error')
+      : failure.kind === 'defect'
+        ? 'Defect'
+        : 'Interrupted';
+
+const endOf = (span: TelemetrySpan) => span.endedAt ?? span.startedAt + (span.durationMs ?? 0);
+
+/** Each span's own time: its duration, less the time its children cover. */
+export const buildSelfTimes = (trace: TelemetryTrace | null): ReadonlyMap<string, number> => {
+  const children = new Map<string, Array<TelemetrySpan>>();
+  for (const span of trace?.spans ?? []) {
+    if (span.parentSpanId === undefined) continue;
+    const siblings = children.get(span.parentSpanId) ?? [];
+    siblings.push(span);
+    children.set(span.parentSpanId, siblings);
+  }
+  const result = new Map<string, number>();
+  for (const span of trace?.spans ?? []) {
+    const start = span.startedAt;
+    const end = endOf(span);
+    let covered = 0;
+    let reached = start;
+    const intervals = (children.get(span.spanId) ?? [])
+      .map((child) => [Math.max(start, child.startedAt), Math.min(end, endOf(child))] as const)
+      .filter(([from, to]) => to > from)
+      .toSorted((left, right) => left[0] - right[0]);
+    for (const [from, to] of intervals) {
+      if (to <= reached) continue;
+      covered += to - Math.max(from, reached);
+      reached = to;
+    }
+    result.set(span.spanId, Math.max(0, end - start - covered));
+  }
+  return result;
+};
+
+/**
+ * Where the trace broke: the failed span none of whose children failed, the earliest such one.
+ * The callout jumps there; the waterfall marks it `origin`.
+ */
+export const errorOriginOf = (trace: TelemetryTrace | null): TelemetrySpan | undefined => {
+  const failed = trace?.spans.filter((span) => span.status === 'failure') ?? [];
+  const failedParents = new Set(failed.flatMap((span) => span.parentSpanId ?? []));
+  return failed
+    .filter((span) => !failedParents.has(span.spanId) && span.failure?.kind !== 'interruption')
+    .toSorted((left, right) => left.startedAt - right.startedAt)[0];
+};
+
+/** Each column's share of the trace's self time, largest first: the trace's anatomy. */
+export const buildAnatomy = (
+  trace: TelemetryTrace | null,
+  selfTimes: ReadonlyMap<string, number>,
+  columnOfSpan: (spanId: string) => string | undefined,
+): ReadonlyArray<{ readonly column: string; readonly ms: number; readonly share: number }> => {
+  const byColumn = new Map<string, number>();
+  for (const span of trace?.spans ?? []) {
+    const column = columnOfSpan(span.spanId);
+    if (column === undefined) continue;
+    byColumn.set(column, (byColumn.get(column) ?? 0) + (selfTimes.get(span.spanId) ?? 0));
+  }
+  const total = [...byColumn.values()].reduce((sum, ms) => sum + ms, 0);
+  return [...byColumn]
+    .map(([column, ms]) => ({ column, ms, share: total === 0 ? 0 : ms / total }))
+    .toSorted((left, right) => right.ms - left.ms || left.column.localeCompare(right.column));
+};
 
 export const formatDuration = (durationMs: number) => {
   if (durationMs < 1) return `${Math.round(durationMs * 1000)}µs`;

@@ -487,6 +487,17 @@ export const Dashboard = Html.component({
         return replayStep([{ type: 'SELECT_SPAN', spanId: msg.spanId }]);
       case 'ToggledSpanLogs':
         return replayStep([{ type: 'TOGGLE_SPAN', spanId: msg.spanId }]);
+      case 'ClickedErrorOrigin':
+        // Selected, its cause open, its row in view and focused.
+        return replayStep(
+          model.replay.openedSpanId === msg.spanId
+            ? [{ type: 'SELECT_SPAN', spanId: msg.spanId }]
+            : [{ type: 'TOGGLE_SPAN', spanId: msg.spanId }],
+        ).run(
+          Command.asNoop(
+            FocusElement.make({ selector: `[data-span-id=${JSON.stringify(msg.spanId)}]` }),
+          ),
+        );
       case 'MovedSpanFocus': {
         const spans = trace?.spans ?? [];
         if (spans.length === 0) return model;

@@ -21,6 +21,9 @@ import {
   type TelemetrySnapshot,
   type TelemetryTrace,
   assignLanes,
+  buildAnatomy,
+  buildSelfTimes,
+  errorOriginOf,
   buildArchitectureNodes,
   buildArchitectureSearchOptions,
   buildDiscoveredNodeIds,
@@ -135,6 +138,7 @@ export const Msg = UiSchema.TaggedEnum({
   HoveredSpan: { spanId: Schema.NullOr(Schema.String) },
   FocusedSpan: { spanId: Schema.String },
   ToggledSpanLogs: { spanId: Schema.String },
+  ClickedErrorOrigin: { spanId: Schema.String },
   MovedSpanFocus: { direction: Schema.Finite },
   OpenedSelectedSpanLogs: {},
   PressedEscape: {},
@@ -333,6 +337,28 @@ const filterStage = memo(
 
 const nodeStatsOf = memo(buildNodeStats);
 
+/** The trace read through its columns: where each span's time went, and where it broke. */
+const anatomyStage = memo(
+  (
+    trace: TelemetryTrace | null,
+    nodeOf: ReadonlyMap<string, string>,
+    laneNodes: ReturnType<typeof laneStage>,
+  ) => {
+    const columnByNodeId = new Map(laneNodes.map((node) => [node.id, node.group]));
+    const columnOfSpan = (spanId: string) => {
+      const nodeId = nodeOf.get(spanId);
+      return nodeId === undefined ? undefined : columnByNodeId.get(nodeId);
+    };
+    const selfTimes = buildSelfTimes(trace);
+    return {
+      columnOfSpan,
+      selfTimes,
+      anatomy: buildAnatomy(trace, selfTimes, columnOfSpan),
+      errorOrigin: errorOriginOf(trace),
+    };
+  },
+);
+
 const capturedLogs = memo(capturedLogCountOf);
 
 const drawEdges = memo(
@@ -389,6 +415,7 @@ export const derive = (model: DashboardModel) => {
     laneNodes,
     seenSpanNames: discovery.seenSpanNames,
     ...filtered,
+    ...anatomyStage(trace, traceData.nodeOf, laneNodes),
     nodeStats: nodeStatsOf(traceData.graphNodes, model.operations),
     capturedLogCount: capturedLogs(model.completedTraces),
     drawnEdges: drawEdges(discovery.edges, model.measured),

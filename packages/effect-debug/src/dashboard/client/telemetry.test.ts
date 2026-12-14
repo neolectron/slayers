@@ -8,6 +8,12 @@ import {
   type TelemetrySpan,
   type TelemetryTrace,
   assignLanes,
+  buildAnatomy,
+  buildSelfTimes,
+  durationToneOf,
+  errorOriginOf,
+  failureLabelOf,
+  hueOf,
   buildArchitectureNodes,
   buildDiscoveredNodeIds,
   buildDormantEdges,
@@ -817,5 +823,76 @@ describe('lane drag', () => {
     expect(laneDragLayout({ group: 'http', offset: 9, keyboard: true }, order, lanes, 1).over).toBe(
       'authorization',
     );
+  });
+});
+
+describe('the trace anatomy', () => {
+  it('gives each span its own time: its duration less what its children cover', () => {
+    const self = buildSelfTimes(orderTrace);
+    // GET 0–100 covers Orders.get 10–90: 20 of its own.
+    expect(self.get('http')).toBe(20);
+    // Orders.get 10–90 covers 20–50 (two overlapping children) and 60–65: 80 - 35.
+    expect(self.get('get')).toBe(45);
+    expect(self.get('find')).toBe(10);
+    expect(self.get('sql')).toBe(20);
+    expect(buildSelfTimes(null).size).toBe(0);
+  });
+
+  it("splits the trace's own time by column, largest first", () => {
+    const columns: Record<string, string> = {
+      http: 'Handlers',
+      get: 'Orders',
+      policy: 'Policy',
+      policy2: 'Policy',
+      find: 'OrderRepository',
+      sql: 'kysely',
+    };
+    const anatomy = buildAnatomy(orderTrace, buildSelfTimes(orderTrace), (id) => columns[id]);
+    expect(anatomy.map((part) => [part.column, part.ms])).toEqual([
+      ['Orders', 45],
+      ['Handlers', 20],
+      ['kysely', 20],
+      ['Policy', 15],
+      ['OrderRepository', 10],
+    ]);
+    expect(anatomy.reduce((sum, part) => sum + part.share, 0)).toBeCloseTo(1);
+  });
+
+  it('finds where a trace broke: the earliest failed span with no failed child', () => {
+    expect(errorOriginOf(orderTrace)?.spanId).toBe('policy2');
+    const nested: TelemetryTrace = {
+      ...orderTrace,
+      spans: [
+        span('root', 'GET', 0, 50, undefined, { status: 'failure' }),
+        span('a', 'A.run', 5, 40, 'root', { status: 'failure' }),
+        span('b', 'B.run', 10, 5, 'a', {
+          status: 'failure',
+          failure: { kind: 'error', tag: 'OrderNotFound', cause: 'OrderNotFound: …' },
+        }),
+        span('stop', 'C.run', 20, 5, 'a', {
+          status: 'failure',
+          failure: { kind: 'interruption' },
+        }),
+      ],
+    };
+    expect(errorOriginOf(nested)?.spanId).toBe('b');
+    expect(errorOriginOf({ ...orderTrace, spans: orderTrace.spans.slice(0, 5) })).toBeUndefined();
+  });
+
+  it('names failures, tones durations and colors columns stably', () => {
+    expect(
+      [
+        { kind: 'error', tag: 'OrderNotFound' },
+        { kind: 'error' },
+        { kind: 'defect' },
+        { kind: 'interruption' },
+        undefined,
+      ].map((failure) => failureLabelOf(failure as Parameters<typeof failureLabelOf>[0])),
+    ).toEqual(['OrderNotFound', 'Error', 'Defect', 'Interrupted', undefined]);
+    expect([10, 250, 999, 1000].map(durationToneOf)).toEqual(['normal', 'warn', 'warn', 'slow']);
+    expect(hueOf('Orders')).toBe(hueOf('Orders'));
+    expect(hueOf('Orders')).not.toBe(hueOf('Policy'));
+    expect(hueOf('Orders')).toBeGreaterThanOrEqual(0);
+    expect(hueOf('Orders')).toBeLessThan(360);
   });
 });

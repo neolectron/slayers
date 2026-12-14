@@ -1580,3 +1580,102 @@ button {
     animation: none !important;
   }
 }
+
+/* --- Columns, anatomy and error origin --------------------------------------------------------- */
+
+/* One color per column (`--column-hue`, from its name), the same wherever the column shows. */
+.lane,
+.node,
+.span-row,
+.anatomy-part {
+  --column-color: oklch(0.68 0.13 var(--column-hue, 260));
+}
+.lane-header {
+  border-top: 3px solid var(--column-color);
+}
+.node {
+  border-left: 3px solid var(--column-color);
+}
+.span-row {
+  box-shadow: inset 3px 0 0 var(--column-color);
+}
+.span-row.origin {
+  box-shadow: inset 3px 0 0 var(--destructive);
+}
+
+.anatomy {
+  display: flex;
+  gap: 2px;
+  width: min(24rem, 100%);
+  height: 6px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 9999px;
+}
+.anatomy-part {
+  flex-basis: 0;
+  min-width: 3px;
+  background: var(--column-color);
+}
+
+.error-callout {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 1;
+  gap: 6px;
+  min-width: 0;
+  max-width: 24rem;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklab, var(--destructive) 40%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.error-callout:hover {
+  background: color-mix(in oklab, var(--destructive) 14%, transparent);
+}
+.error-callout:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.origin-chip,
+.failure-tag {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+.failure-tag {
+  border-color: color-mix(in oklab, var(--destructive) 40%, transparent);
+  color: var(--destructive);
+}
+
+/* Durations read by threshold: amber from 250 ms, red from 1 s. */
+.tone-normal {
+  color: var(--muted-foreground);
+}
+.tone-warn {
+  color: oklch(0.7 0.15 70);
+}
+.tone-slow {
+  color: var(--destructive);
+}
+.duration-pill {
+  padding: 0 6px;
+  border-radius: 9999px;
+  background: var(--muted);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.span-failure {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

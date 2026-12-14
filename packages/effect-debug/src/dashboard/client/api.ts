@@ -30,6 +30,13 @@ const Span = Schema.Struct({
   ),
   durationMs: Schema.optionalKey(Schema.Finite),
   status: Schema.optionalKey(Status),
+  failure: Schema.optionalKey(
+    Schema.Struct({
+      kind: Schema.Literals(['error', 'defect', 'interruption']),
+      tag: Schema.optionalKey(Schema.String),
+      cause: Schema.optionalKey(Schema.String),
+    }),
+  ),
   startedAt: Schema.Finite,
   endedAt: Schema.optionalKey(Schema.Finite),
   logs: Schema.optionalKey(Schema.Array(Log)),

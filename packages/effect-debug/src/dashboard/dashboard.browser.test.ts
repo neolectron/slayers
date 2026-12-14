@@ -109,7 +109,7 @@ const launchChrome = async () => {
   };
   const pageState = () =>
     evaluate<string>(
-      `JSON.stringify({ traces: [...document.querySelectorAll('[data-trace-id] .mono')].map((e) => e.textContent), mode: document.querySelector('[data-replay-mode]')?.dataset.replayMode, title: document.querySelector('[data-trace-title]')?.textContent, spans: [...document.querySelectorAll('[data-span-id]')].map((e) => e.textContent?.slice(0, 40)), lanes: [...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup + (l.classList.contains('dragging') ? '*' : '') + ':' + l.style.transform), stored: localStorage.getItem('slayers-effect-debug:lane-order') })`,
+      `JSON.stringify({ traces: [...document.querySelectorAll('[data-trace-id] .trace-name')].map((e) => e.textContent), mode: document.querySelector('[data-replay-mode]')?.dataset.replayMode, title: document.querySelector('[data-trace-title]')?.textContent, spans: [...document.querySelectorAll('[data-span-id]')].map((e) => e.textContent?.slice(0, 40)), lanes: [...document.querySelectorAll('[data-lane-group]')].map((l) => l.dataset.laneGroup + (l.classList.contains('dragging') ? '*' : '') + ':' + l.style.transform), stored: localStorage.getItem('slayers-effect-debug:lane-order') })`,
     ).catch((error: unknown) => String(error));
   const waitFor = async (expression: string, timeout = 5000) => {
     const deadline = Date.now() + timeout;
@@ -375,12 +375,39 @@ describe.skipIf(!chromeInstalled)('the dashboard in Chrome', () => {
     await chrome.waitFor(`document.querySelectorAll('[data-trace-id]').length === 3`);
     expect(
       await chrome.evaluate<Array<string>>(
-        `[...document.querySelectorAll('[data-trace-id] .mono')].map((e) => e.textContent)`,
+        `[...document.querySelectorAll('[data-trace-id] .trace-name')].map((e) => e.textContent)`,
       ),
     ).toEqual(['GET /boom', 'GET /orders/2', 'GET /orders/1']);
     await chrome.waitFor(
       `document.querySelector('[data-trace-title]').textContent === 'GET /boom'`,
     );
+
+    // A failed trace says where it broke: the callout names the span and its error, and opens its
+    // cause; the row is marked origin. The anatomy bar splits the time by column.
+    await chrome.waitFor(`document.querySelector('[data-error-origin]')`);
+    expect(await chrome.evaluate(`document.querySelector('[data-error-origin]').textContent`)).toBe(
+      'Failed in Orders.boomOrderNotFound',
+    );
+    await chrome.click('[data-error-origin]');
+    await chrome.waitFor(`document.querySelector('[data-span-failure]')`);
+    expect(
+      await chrome.evaluate(`document.querySelector('[data-span-failure] .log-cause').textContent`),
+    ).toContain('OrderNotFound');
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('.span-row.origin [data-span-id]')].map((b) => b.querySelector('.mono').textContent)`,
+      ),
+    ).toEqual(['Orders.boom']);
+    expect(
+      await chrome.evaluate(
+        `[...document.querySelectorAll('[data-anatomy-column]')].map((p) => p.dataset.anatomyColumn).sort()`,
+      ),
+    ).toEqual(['Handlers', 'Orders']);
+    expect(
+      await chrome.evaluate(
+        `getComputedStyle(document.querySelector('[data-lane-group="Orders"] .lane-header')).borderTopColor === getComputedStyle(document.querySelector('[data-anatomy-column="Orders"]')).backgroundColor`,
+      ),
+    ).toBe(true);
 
     // A click replays a trace: its spans become graph nodes in their lanes, joined by edges.
     await chrome.click('[data-trace-id]:nth-child(3)');

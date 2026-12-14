@@ -113,13 +113,20 @@ cached for good after the first visit).
 
 What it shows:
 
-- **Root spans**, newest first, with the ones still running on top. A new trace replays as it
-  completes. Hover or focus one to preview it; click it to replay it.
+- **Root spans**, newest first, with the ones still running on top, each with its duration (amber
+  from 250 ms, red from 1 s) and, when it failed, what failed (`OrderNotFound`, `Defect`). A new
+  trace replays as it completes. Hover or focus one to preview it; click it to replay it.
+- **Where it broke**: a failed trace names the span its failure started in (the failed span none of
+  whose children failed) and its error, in the header. One click selects that span, marked
+  `origin` in the waterfall, and opens its cause with the stack trace.
+- **The trace's anatomy**: a bar under its name splits its time by column (each span's own time,
+  less its children's), in the columns' colors.
 - **The replay**: play, pause, auto-replay (with a 500 ms countdown between loops), 0.5× to 4×,
   and a scrubber with a mark where each span ends and each log is written. A trace of 50 ms and
   one of 20 s both take 6 to 30 s at 1×.
-- **The span waterfall**, indented by depth, with each span's progress during the replay, its
-  outcome and, one click away, its logs (annotations and causes included).
+- **The span waterfall**, indented by depth and edged in its column's color, with each span's
+  progress during the replay, its outcome and error tag, its duration and own time (hover it) and,
+  one click away, its cause and logs (annotations and causes included).
 - **The service graph**: one node per service or program the trace touched, in columns taken
   from the span names (see below), the calls between them as curves that a dot travels along as
   the replay reaches them, and each node's totals since the server started. Nodes that run at the
