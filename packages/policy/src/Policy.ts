@@ -295,6 +295,18 @@ export interface CurrentActor<Actor> {
 declare const CurrentActorTypeId: unique symbol;
 
 /**
+ * The port `hasRole` reads roles through: given the actor and the effect that loads its roles
+ * (`make`'s `roles`), answer them, from a cache or by running `load`. It can't add errors or
+ * requirements of its own: an adapter handles its store's failures, by falling back on `load`.
+ */
+export interface RolesCache<Actor, Role> {
+  readonly lookup: <E, R>(
+    actor: Actor,
+    load: Effect.Effect<ReadonlyArray<Role>, E, R>,
+  ) => Effect.Effect<ReadonlyArray<Role>, E, R>;
+}
+
+/**
  * Creates the authorization toolkit of an application whose actors decode with `actor`: the
  * current actor service, ways to provide and narrow it, and named policies over it.
  *
@@ -328,6 +340,43 @@ export const make = <
     return Effect.isEffect(roles) ? roles : Effect.succeed(roles);
   };
 
+  type Cache = RolesCache<S['Type'], Role>;
+
+  /** No cache: every check loads the roles. */
+  const uncached: Cache = { lookup: (_actor, load) => load };
+
+  /** This application's `RolesCache` port; `uncached` unless provided. */
+  const RolesCacheRef = Context.Reference<Cache>(`${options.key}/RolesCache`, {
+    defaultValue: () => uncached,
+  });
+
+  /**
+   * Builds an in-memory adapter, for one request: each actor's roles load once while it is
+   * provided, keyed by the actor value, so an actor provided another way inside reads its own. A
+   * load that fails is not kept: the next check loads again. It never forgets a success, so don't
+   * share it across requests.
+   */
+  const rolesInMemory: Effect.Effect<Cache> = Effect.sync(() => {
+    const loaded = new Map<S['Type'], Effect.Effect<ReadonlyArray<Role>, unknown, unknown>>();
+    return {
+      lookup: <E, R>(actor: S['Type'], load: Effect.Effect<ReadonlyArray<Role>, E, R>) =>
+        Effect.suspend(() => {
+          const hit = loaded.get(actor) as Effect.Effect<ReadonlyArray<Role>, E, R> | undefined;
+          if (hit !== undefined) return hit;
+          return Effect.flatMap(Effect.cached(load), (cached) => {
+            // Concurrent checks share one load; a failed one leaves, so a retry loads again.
+            const forgetOnFailure = Effect.onError(cached, () =>
+              Effect.sync(() => {
+                if (loaded.get(actor) === forgetOnFailure) loaded.delete(actor);
+              }),
+            );
+            loaded.set(actor, forgetOnFailure);
+            return forgetOnFailure;
+          });
+        }),
+    };
+  });
+
   return {
     /** The service holding the actor a request, a tool call or a job runs as. */
     CurrentActor,
@@ -343,7 +392,15 @@ export const make = <
           ...roles: ReadonlyArray<Role>
         ): Effect.Effect<boolean, RolesError, CurrentActor<S['Type']> | RolesRequirements> =>
           Effect.flatMap(CurrentActor, (actor) =>
-            Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
+            Effect.flatMap(RolesCacheRef, (cache) =>
+              Effect.map(
+                cache.lookup(
+                  actor,
+                  Effect.suspend(() => rolesOf(actor)),
+                ),
+                (held) => held.some((role) => roles.includes(role)),
+              ),
+            ),
           ),
       },
     ),
@@ -354,6 +411,18 @@ export const make = <
         self: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, E, Exclude<R, CurrentActor<S['Type']>>> =>
         Effect.provideService(self, CurrentActor, actor),
+    /**
+     * The port `hasRole` loads roles through (`RolesCache`). Without an adapter, every check loads
+     * them. Provide one where it should apply, with the scope you choose: your own adapter in a
+     * layer for the app, `Effect.provideServiceEffect` on a request, some routes or one use case.
+     */
+    RolesCache: RolesCacheRef,
+    /**
+     * A fresh in-memory `RolesCache` adapter: each actor's roles load once while it is provided.
+     * `Effect.provideServiceEffect(Access.RolesCache, Access.rolesInMemory)` on a request caches
+     * for that request only.
+     */
+    rolesInMemory,
     /**
      * The policy `name`: allows when the effect `allows` succeeds with `true`, denies with
      * `Forbidden` when it succeeds with `false`. Read the actor with `Access.currentActor`, its roles

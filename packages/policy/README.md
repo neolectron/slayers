@@ -6,14 +6,14 @@ service, named and traced policies, combinators and a per-request ledger that re
 nothing authorized. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (everything a use case needs:
-  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), `protect` and
+  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `RolesCache`, `currentActor`…), `protect` and
   `skipEnforcement`, plus what transports use: `enforce`, `Authorization`, `Forbidden`, `PolicyNotEvaluated`.
 - `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation,
   `coverage`) and the HttpRouter one (`enforceRoutes`, `enforceAllRoutes`).
 
 Guides, with short examples: [writing policies](../../docs/policy/policies.md),
 [enforcement](../../docs/policy/enforcement.md), [HTTP](../../docs/policy/http.md),
-[protected services](../../docs/policy/permits.md).
+[protected services](../../docs/policy/permits.md), [roles](../../docs/policy/roles.md).
 
 ## 1. Define your actors
 
@@ -46,7 +46,9 @@ export const Access = Policy.make({
 
 On the current actor, `yield* Access.currentActor.hasRole('admin')` is then typed with your roles
 (`hasRole('owner')` is a type error here) and needs what `roles` needs. Without `roles`, `hasRole`
-takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too.
+takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too. Each
+check loads them, unless you provide an `Access.RolesCache` adapter where it should apply: yours,
+or `Access.rolesInMemory` ([roles](../../docs/policy/roles.md)).
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
@@ -61,6 +63,7 @@ takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` 
 | `Access.not(policy)`                   | Allows what `policy` forbids.                                                             |
 | `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.                         |
 | `Access.withPolicy(policy)`            | Pipeable: runs `policy` first and grants a `Permit`; the last argument of an `Effect.fn`. |
+| `Access.RolesCache`                    | The port roles are read through: provide your cache adapter, or `Access.rolesInMemory`.   |
 
 ## 2. Define policies
 
