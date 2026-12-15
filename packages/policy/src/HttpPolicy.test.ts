@@ -13,8 +13,11 @@ import * as Policy from './Policy.ts';
 
 const Actor = Schema.TaggedStruct('User', { id: Schema.String });
 const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/HttpAuth' });
-const readDocuments = Access.policy('document:read', (actor) => actor.id === 'alice');
-const deleteDocuments = Access.policy('document:delete', () => false);
+const readDocuments = Access.policy(
+  'document:read',
+  Effect.map(Access.currentActor, (actor) => actor.id === 'alice'),
+);
+const deleteDocuments = Access.policy('document:delete', Effect.succeed(false));
 
 class Authenticated extends HttpApiMiddleware.Service<
   Authenticated,

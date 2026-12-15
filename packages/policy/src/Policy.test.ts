@@ -27,15 +27,23 @@ class DocumentNotFound extends Data.TaggedError('DocumentNotFound')<{
 }> {}
 
 const DocumentPolicy = {
-  manage: Access.policy('document:manage', (actor) => actor._tag === 'User'),
+  manage: Access.policy(
+    'document:manage',
+    Effect.map(Access.currentActor, (actor) => actor._tag === 'User'),
+  ),
   edit: (documentId: string) =>
-    Access.policyEffect('document:edit', (actor) =>
-      Effect.map(
-        Documents.use((documents) => documents.ownerOf(documentId)),
-        (owner) => actor._tag === 'User' && actor.id === owner,
-      ),
+    Access.policy(
+      'document:edit',
+      Effect.gen(function* () {
+        const actor = yield* Access.currentActor;
+        const owner = yield* Documents.use((documents) => documents.ownerOf(documentId));
+        return actor._tag === 'User' && actor.id === owner;
+      }),
     ),
-  administer: Access.policy('document:administer', (actor) => actor._tag === 'User' && actor.admin),
+  administer: Access.policy(
+    'document:administer',
+    Effect.map(Access.currentActor, (actor) => actor._tag === 'User' && actor.admin),
+  ),
 };
 
 const editDocument = Effect.fn('editDocument')(function* (documentId: string) {
