@@ -6,13 +6,14 @@ service, named and traced policies, combinators and a per-request ledger that re
 nothing authorized. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (everything a use case needs:
-  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…) and `skipEnforcement`, plus what
-  transports use: `enforce`, `Authorization`, `Forbidden`, `PolicyNotEvaluated`.
+  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), `protect` and
+  `skipEnforcement`, plus what transports use: `enforce`, `Authorization`, `Forbidden`, `PolicyNotEvaluated`.
 - `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation,
   `coverage`) and the HttpRouter one (`enforceRoutes`, `enforceAllRoutes`).
 
 Guides, with short examples: [writing policies](../../docs/policy/policies.md),
-[enforcement](../../docs/policy/enforcement.md), [HTTP](../../docs/policy/http.md).
+[enforcement](../../docs/policy/enforcement.md), [HTTP](../../docs/policy/http.md),
+[protected services](../../docs/policy/permits.md).
 
 ## 1. Define your actors
 
@@ -49,17 +50,17 @@ takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` 
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
-| Member                                 | What it is                                                                       |
-| -------------------------------------- | -------------------------------------------------------------------------------- |
-| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.           |
-| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.       |
-| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                             |
-| `Access.policy(name, allows)`          | A named policy: allows when the `Effect<boolean>` `allows` succeeds with `true`. |
-| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                           |
-| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                                  |
-| `Access.not(policy)`                   | Allows what `policy` forbids.                                                    |
-| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.                |
-| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.              |
+| Member                                 | What it is                                                                                |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.                    |
+| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.                |
+| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                                      |
+| `Access.policy(name, allows)`          | A named policy: allows when the `Effect<boolean>` `allows` succeeds with `true`.          |
+| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                                    |
+| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                                           |
+| `Access.not(policy)`                   | Allows what `policy` forbids.                                                             |
+| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.                         |
+| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first and grants a `Permit`; the last argument of an `Effect.fn`. |
 
 ## 2. Define policies
 
