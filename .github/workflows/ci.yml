@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -20,4 +24,34 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # format, lint, typecheck, test, build and the release manifest preflight.
       - run: pnpm check
+      # Packs every package and installs it in a clean npm consumer: what npm would publish.
+      - run: pnpm release:smoke
+
+  # Installable preview tarballs for every pull request. Non-blocking: it skips until the
+  # pkg.pr.new GitHub app (https://github.com/apps/pkg-pr-new) is installed on the repository.
+  preview:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Publish preview packages
+        run: |
+          set +e
+          pnpm dlx pkg-pr-new publish --pnpm './packages/*' 2>&1 | tee pkg-pr-new.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ] && grep -q "pkg-pr-new is not installed" pkg-pr-new.log; then
+            echo "Preview packages skipped: install https://github.com/apps/pkg-pr-new on this repository to enable them." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$status"

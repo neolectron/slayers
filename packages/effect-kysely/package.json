@@ -2,6 +2,18 @@
   "name": "@slayers/effect-kysely",
   "version": "0.1.0",
   "description": "Run Kysely queries as Effects: typed SqlError reasons, interruption, transactions, savepoints, after-commit hooks and streams.",
+  "keywords": [
+    "database",
+    "effect",
+    "effect-ts",
+    "kysely",
+    "sql",
+    "transactions"
+  ],
+  "homepage": "https://github.com/neolectron/slayers/tree/main/packages/effect-kysely#readme",
+  "bugs": {
+    "url": "https://github.com/neolectron/slayers/issues"
+  },
   "license": "MIT",
   "author": "neolectron",
   "repository": {
@@ -28,12 +40,15 @@
         "default": "./dist/EffectKysely.js"
       }
     },
-    "access": "public"
+    "access": "public",
+    "provenance": true,
+    "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json"
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json",
+    "prepack": "pnpm run build"
   },
   "devDependencies": {
     "@effect/language-service": "catalog:",
@@ -48,5 +63,8 @@
   "peerDependencies": {
     "effect": "^4.2.1",
     "kysely": "^0.29.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }
