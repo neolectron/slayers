@@ -14,6 +14,7 @@ import * as Policy from './Policy.ts';
 const Actor = Schema.TaggedStruct('User', { id: Schema.String });
 const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/HttpAuth' });
 const readDocuments = Access.policy('document:read', (actor) => actor.id === 'alice');
+const deleteDocuments = Access.policy('document:delete', () => false);
 
 class Authenticated extends HttpApiMiddleware.Service<
   Authenticated,
@@ -35,6 +36,7 @@ const Api = HttpApi.make('test')
         }),
       )
       .add(HttpApiEndpoint.get('leak', '/leak', { success: Schema.String }))
+      .add(HttpApiEndpoint.get('swallow', '/swallow', { success: Schema.String }))
       .middleware(Authenticated),
   )
   .middleware(HttpPolicy.Enforce);
@@ -52,7 +54,10 @@ const handler = HttpRouter.toWebHandler(
       HttpApiBuilder.group(Api, 'documents', (handlers) =>
         handlers
           .handle('list', () => Effect.succeed('documents').pipe(Access.withPolicy(readDocuments)))
-          .handle('leak', () => Effect.succeed('documents')),
+          .handle('leak', () => Effect.succeed('documents'))
+          .handle('swallow', () =>
+            Effect.ignore(deleteDocuments).pipe(Effect.as('deleted documents')),
+          ),
       ),
     ]),
     Layer.provide([
@@ -91,6 +96,13 @@ describe('HttpPolicy', () => {
     Effect.gen(function* () {
       const leakStatus = yield* statusOf('/leak');
       assert.strictEqual(leakStatus, 500);
+    }),
+  );
+
+  it.effect('refuses with a 500 an endpoint whose handler swallowed a denial', () =>
+    Effect.gen(function* () {
+      const swallowStatus = yield* statusOf('/swallow');
+      assert.strictEqual(swallowStatus, 500);
     }),
   );
 });
