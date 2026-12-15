@@ -2,6 +2,7 @@
   "name": "@slayers/effect-kysely",
   "version": "0.1.0",
   "description": "Run Kysely queries as Effects: typed SqlError reasons, interruption, transactions, savepoints, after-commit hooks and streams.",
+  "license": "MIT",
   "author": "neolectron",
   "repository": {
     "type": "git",
@@ -11,7 +12,9 @@
   "files": [
     "dist",
     "src",
-    "!src/**/*.test.ts"
+    "!src/**/*.test.ts",
+    "README.md",
+    "LICENSE"
   ],
   "type": "module",
   "sideEffects": false,

@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "A sack of layers for Effect programmers",
+  "license": "MIT",
   "author": "neolectron",
   "type": "module",
   "scripts": {
