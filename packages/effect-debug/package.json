@@ -103,8 +103,8 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "@effect/platform-node": "^4.2.1",
-    "effect": "^4.2.1",
+    "@effect/platform-node": "^4.2.0",
+    "effect": "^4.2.0",
     "typescript": "7.0.2"
   },
   "peerDependenciesMeta": {

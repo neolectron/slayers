@@ -29,10 +29,11 @@ So releasing is: review and merge the version pull request.
 
 ## Checks
 
-| Command              | What it proves                                                                                                                                                                                                     |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `pnpm release:check` | Every manifest is publishable: license, repository, `publishConfig` (public, provenance, exports into `dist`), `prepack`, a `LICENSE` identical to the root one. Part of `pnpm check`.                             |
-| `pnpm release:smoke` | Packs every package as npm would, then installs the tarball with its peers in a clean npm project outside the repository: every export imports on Node and typechecks against the shipped declarations (NodeNext). |
+| Command                          | What it proves                                                                                                                                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pnpm release:check`             | Every manifest is publishable: license, repository, `publishConfig` (public, provenance, exports into `dist`), `prepack`, a `LICENSE` identical to the root one. Part of `pnpm check`.                             |
+| `pnpm release:smoke`             | Packs every package as npm would, then installs the tarball with its peers in a clean npm project outside the repository: every export imports on Node and typechecks against the shipped declarations (NodeNext). |
+| `pnpm test:effect-floor 4.0.0 …` | Typechecks and tests packages at the lowest `effect` their peer range accepts (CI job `effect-floor`). Rewrites the catalog and lockfile: run it on a throwaway checkout.                                          |
 
 ## One-time setup
 

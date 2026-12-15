@@ -18,7 +18,8 @@
     "changeset": "changeset",
     "changeset:version": "changeset version && pnpm install --no-frozen-lockfile && oxfmt",
     "release:check": "node scripts/release/check-publish-ready.mjs",
-    "release:smoke": "for p in packages/*; do node scripts/release/smoke-pack.mjs $p || exit 1; done"
+    "release:smoke": "for p in packages/*; do node scripts/release/smoke-pack.mjs $p || exit 1; done",
+    "test:effect-floor": "scripts/test-effect-version.sh"
   },
   "devDependencies": {
     "@changesets/changelog-github": "catalog:",
