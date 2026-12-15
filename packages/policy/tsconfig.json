@@ -7,6 +7,7 @@
       {
         "name": "@effect/language-service",
         "allowedUnstableApis": [
+          "@effect/vitest#it",
           "effect/http-api/HttpApi#HttpApi",
           "effect/http-api/HttpApi#make",
           "effect/http-api/HttpApi#reflect",
@@ -16,9 +17,17 @@
           "effect/http-api/HttpApiGroup#Constraint",
           "effect/http-api/HttpApiGroup#make",
           "effect/http-api/HttpApiMiddleware#Service",
+          "effect/http/HttpRouter#HttpRouter",
+          "effect/http/HttpRouter#Request",
+          "effect/http/HttpRouter#RouteContext",
+          "effect/http/HttpRouter#add",
+          "effect/http/HttpRouter#middleware",
           "effect/http/HttpRouter#toWebHandler",
           "effect/http/HttpServer#layerServices",
-          "@effect/vitest#it"
+          "effect/http/HttpServerRequest#HttpServerRequest",
+          "effect/http/HttpServerResponse#HttpServerResponse",
+          "effect/http/HttpServerResponse#empty",
+          "effect/http/HttpServerResponse#text"
         ]
       }
     ]
