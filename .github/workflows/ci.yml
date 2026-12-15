@@ -29,6 +29,27 @@ jobs:
       # Packs every package and installs it in a clean npm consumer: what npm would publish.
       - run: pnpm release:smoke
 
+  # The lowest `effect` each peer range accepts: typecheck and test at it.
+  effect-floor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - effect: 4.0.0
+            packages: '@slayers/policy @slayers/tail-sampling @slayers/effect-kysely'
+          - effect: 4.2.0
+            packages: '@slayers/effect-debug'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: scripts/test-effect-version.sh ${{ matrix.effect }} ${{ matrix.packages }}
+
   # Installable preview tarballs for every pull request. Non-blocking: it skips until the
   # pkg.pr.new GitHub app (https://github.com/apps/pkg-pr-new) is installed on the repository.
   preview:

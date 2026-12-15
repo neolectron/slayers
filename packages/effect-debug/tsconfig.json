@@ -55,7 +55,8 @@
           "effect/http/HttpServerResponse#setHeaders",
           "effect/http/HttpServerResponse#text",
           "effect/http/HttpServerResponse#uint8Array",
-          "effect/persistence/KeyValueStore"
+          "effect/persistence/KeyValueStore",
+          "effect/ui"
         ]
       }
     ],
