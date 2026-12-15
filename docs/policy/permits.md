@@ -69,3 +69,5 @@ Access.any(
 - Public work that reads a protected service names its rule as a policy that allows everyone, so
   it shows in traces and in review: `Access.withPolicy(Access.named('public:catalog', Effect.void))`.
   It is a real allow: it authorizes the whole unit of work, like any policy.
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).
