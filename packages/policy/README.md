@@ -7,7 +7,7 @@ nothing authorized. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (everything a use case needs:
   `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), plus what transports use:
-  `enforce`, `audit`, `Forbidden`, `PolicyNotEvaluated`.
+  `enforce`, `Forbidden`, `PolicyNotEvaluated`.
 - `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation, `coverage`).
 
 ## 1. Define your actors
@@ -156,10 +156,14 @@ These examples run as a test: [`Readme.test.ts`](src/Readme.test.ts).
 ## 4. Enforce: every request evaluates a policy
 
 `Policy.enforce(operation)(effect)` runs `effect` with a fresh ledger that every named policy
-marks. If the effect succeeds and no policy was evaluated, it dies with `PolicyNotEvaluated`: the
-result was produced without an authorization decision, so it must not be sent. Failures (a denial,
-an invalid payload) pass through. `Policy.audit(effect)` returns `{ value, policies }` for
-transports that report the defect themselves (an MCP dispatcher, a tool loop).
+marks with its decision. If the effect succeeds and no policy allowed it, it dies with
+`PolicyNotEvaluated`: the result was produced without an authorization decision, so it must not be
+sent. That covers a handler that evaluated no policy, and one that caught a denial and answered
+anyway (`Effect.ignore`, a broad `Effect.catch`): to fall back on another policy, use
+`Access.any`. Only a decision at the top of the use case counts: a policy that allows inside a
+`not`, or inside another policy that denied, does not. It is a defect, not an error, so no
+`catchTag` in a handler can turn it back into an answer. Failures (a denial, an invalid payload)
+pass through.
 
 ### HttpApi
 

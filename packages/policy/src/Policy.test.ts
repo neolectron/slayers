@@ -7,6 +7,7 @@ const Robot = Schema.TaggedStruct('Robot', { name: Schema.String });
 const Actor = Schema.Union([User, Robot]);
 
 const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/Access' });
+type AsActor = typeof Access.CurrentActor.Identifier;
 
 const alice = User.make({ id: 'alice', admin: false });
 const admin = User.make({ id: 'root', admin: true });
@@ -105,11 +106,13 @@ describe('Policy', () => {
 
   it.effect('records the evaluated policies and fails a success that evaluated none', () =>
     Effect.gen(function* () {
-      const audited = yield* Policy.audit(
-        Effect.tap(Policy.audit(DocumentPolicy.manage), () => DocumentPolicy.manage),
-      ).pipe(Access.provide(alice));
-      assert.deepStrictEqual(audited.policies, ['document:manage', 'document:manage']);
-      assert.deepStrictEqual(audited.value.policies, ['document:manage']);
+      const swallowed = yield* Effect.ignore(DocumentPolicy.manage).pipe(
+        Policy.enforce('documents.view'),
+        Access.provide(robot),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.hasDies(swallowed));
+      assert.include(String(swallowed), '(document:manage: deny)');
 
       const unchecked = yield* Effect.succeed('data').pipe(
         Policy.enforce('documents.list'),
@@ -133,6 +136,90 @@ describe('Policy', () => {
       assert.instanceOf(denied, Policy.Forbidden);
     }),
   );
+
+  describe('enforce fails closed when the handler swallows what its policies decided', () => {
+    const leaks = (handler: Effect.Effect<unknown, unknown, AsActor>) =>
+      Effect.gen(function* () {
+        const exit = yield* handler.pipe(
+          Effect.as('leaked'),
+          Policy.enforce('documents.leak'),
+          Access.provide(alice),
+          Effect.exit,
+        );
+        assert.isTrue(Exit.hasDies(exit), `expected a PolicyNotEvaluated defect, got ${exit}`);
+        assert.include(String(exit), 'documents.leak completed although no policy allowed it');
+      });
+
+    it.effect('a denial ignored, caught or turned into an exit', () =>
+      Effect.gen(function* () {
+        yield* leaks(Effect.ignore(DocumentPolicy.administer));
+        yield* leaks(Effect.exit(DocumentPolicy.administer));
+        yield* leaks(Effect.orElseSucceed(DocumentPolicy.administer, () => 'fallback'));
+        yield* leaks(
+          Effect.ignore(Access.any(DocumentPolicy.administer, DocumentPolicy.administer)),
+        );
+      }),
+    );
+
+    it.effect('a failure (not a denial) ignored', () =>
+      leaks(Effect.ignore(Access.policy('database', Effect.fail('unavailable')))),
+    );
+
+    it.effect('a policy that allows inside a denied not, or inside a denied policy', () =>
+      Effect.gen(function* () {
+        yield* leaks(Effect.ignore(Access.not(DocumentPolicy.manage)));
+        const deniedAfter = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.ignore(
+            Access.named(
+              'document:archive',
+              Effect.andThen(effect, Effect.fail(new Policy.Forbidden({ message: 'no' }))),
+            ),
+          );
+        // Even when it allowed the work enforced inside the denied policy.
+        yield* leaks(deniedAfter(DocumentPolicy.manage.pipe(Policy.enforce('documents.inner'))));
+        yield* leaks(deniedAfter(DocumentPolicy.manage));
+      }),
+    );
+
+    it.effect('still allows what a top-level decision allowed', () =>
+      Effect.gen(function* () {
+        const allowed = (handler: Effect.Effect<unknown, unknown, AsActor>) =>
+          handler.pipe(Effect.as('ok'), Policy.enforce('documents.ok'), Access.provide(alice));
+        // An alternative denied, then the other one allowed.
+        assert.strictEqual(
+          yield* allowed(Access.any(DocumentPolicy.administer, DocumentPolicy.manage)),
+          'ok',
+        );
+        // A not whose policy denied.
+        assert.strictEqual(yield* allowed(Access.not(DocumentPolicy.administer)), 'ok');
+        // A named effect that evaluates other policies inside.
+        assert.strictEqual(
+          yield* allowed(Access.named('document:view', DocumentPolicy.manage)),
+          'ok',
+        );
+        // A unit of work enforced inside a policy: its own policy allows it.
+        assert.strictEqual(
+          yield* allowed(
+            Access.named(
+              'document:batch',
+              Effect.succeed('one').pipe(
+                Access.withPolicy(DocumentPolicy.manage),
+                Policy.enforce('documents.one'),
+              ),
+            ),
+          ),
+          'ok',
+        );
+        // A denial swallowed, then a policy that allowed.
+        assert.strictEqual(
+          yield* allowed(
+            Effect.andThen(Effect.ignore(DocumentPolicy.administer), DocumentPolicy.manage),
+          ),
+          'ok',
+        );
+      }),
+    );
+  });
 
   it.effect('traces each decision as allow, deny or error', () =>
     Effect.gen(function* () {

@@ -7,95 +7,166 @@ export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: u
   { httpApiStatus: 403 },
 ) {}
 
+/** What a policy decided: it allowed, it denied (`Forbidden`), or it failed otherwise. */
+export type Decision = 'allow' | 'deny' | 'error';
+
+/** A named policy evaluated under `enforce`, with its decision. */
+export interface Evaluated {
+  readonly name: string;
+  readonly decision: Decision;
+}
+
 /**
- * A unit of work run under `enforce` (a request, a tool call) succeeded without evaluating any
- * policy. Raised as a defect: its result was produced without an authorization decision.
+ * A unit of work run under `enforce` (a request, a tool call) succeeded without a policy allowing
+ * it: it evaluated none, or every policy it evaluated denied or failed and the handler swallowed
+ * that. Raised as a defect: its result was produced without an authorization decision.
  */
 export class PolicyNotEvaluated extends Data.TaggedError('PolicyNotEvaluated')<{
   readonly operation: string;
+  /** The policies it evaluated, none of which allowed it. */
+  readonly policies: ReadonlyArray<Evaluated>;
 }> {
   override get message() {
-    return `${this.operation} completed without evaluating any policy: apply a policy to the use case it runs, or declare the operation public where its transport is defined.`;
+    if (this.policies.length === 0)
+      return `${this.operation} completed without evaluating any policy: apply a policy to the use case it runs, or declare the operation public where its transport is defined.`;
+    const evaluated = this.policies.map(({ name, decision }) => `${name}: ${decision}`).join(', ');
+    return `${this.operation} completed although no policy allowed it (${evaluated}): a denial or a failure was caught and ignored. Let it fail the request, or use Access.any for alternatives.`;
   }
 }
 
-/** The names of the policies evaluated under each open `audit`, outermost first. */
-const Ledgers = Context.Reference<ReadonlyArray<Array<string>>>('@slayers/policy/Ledgers', {
-  defaultValue: () => [],
+/** What an open audit records: every named policy evaluated, and whether one allowed the work. */
+interface Ledger {
+  readonly policies: Array<Evaluated>;
+  allowed: boolean;
+}
+
+/** Where a decision is made. */
+interface Evaluation {
+  /** The ledgers of the open `enforce`s, outermost first: every named policy enters them. */
+  readonly ledgers: ReadonlyArray<Ledger>;
+  /**
+   * The ledgers a policy that allows here allows the work of: those opened since the innermost
+   * enclosing policy or combinator, whose own decision is the one that counts for the others.
+   */
+  readonly allowing: ReadonlyArray<Ledger>;
+  /** Inside an alternative of `any` or a `not`, where a denial is an expected outcome. */
+  readonly denialExpected: boolean;
+  /** The evaluations inside a policy or combinator run here, built once (see `inside`). */
+  insideExpected: Evaluation | undefined;
+  insideUnexpected: Evaluation | undefined;
+}
+
+const makeEvaluation = (
+  ledgers: ReadonlyArray<Ledger>,
+  allowing: ReadonlyArray<Ledger>,
+  denialExpected: boolean,
+): Evaluation => ({
+  ledgers,
+  allowing,
+  denialExpected,
+  insideExpected: undefined,
+  insideUnexpected: undefined,
 });
 
-/** Set while a policy runs where a denial is an expected outcome: an alternative of `any`, or inside `not`. */
-const DenialExpected = Context.Reference<boolean>('@slayers/policy/DenialExpected', {
-  defaultValue: () => false,
+const Evaluation = Context.Reference<Evaluation>('@slayers/policy/Evaluation', {
+  defaultValue: () => makeEvaluation([], [], false),
 });
+
+/** The evaluation inside a policy or combinator run under `outer`. */
+const inside = (outer: Evaluation, expectsDenial: boolean): Evaluation =>
+  expectsDenial || outer.denialExpected
+    ? (outer.insideExpected ??= makeEvaluation(outer.ledgers, [], true))
+    : (outer.insideUnexpected ??= makeEvaluation(outer.ledgers, [], false));
 
 const isForbidden = Schema.is(Forbidden);
 
 const forbidden = new Forbidden({ message: 'Forbidden' });
 
-/**
- * Runs `self` in its own span annotated with the decision it reached: `allow`, `deny` (Forbidden)
- * or `error`. Where a denial is expected, a denied span still ends successfully so traces only
- * show real failures.
- */
-const traced =
-  (span: string, policy: string) =>
-  <A, E, R>(self: Effect.Effect<A, E, R>) =>
-    Effect.flatMap(DenialExpected, (denialExpected) => {
-      const decided = self.pipe(
-        Effect.tap(() => Effect.annotateCurrentSpan('policy.decision', 'allow')),
-        Effect.tapCause((cause) =>
-          Effect.annotateCurrentSpan(
-            'policy.decision',
-            Option.exists(Cause.findErrorOption(cause), isForbidden) ? 'deny' : 'error',
-          ),
-        ),
-      );
-      const inSpan = Effect.withSpan(
-        span,
-        { attributes: { 'policy.name': policy } },
-        { captureStackTrace: false },
-      );
-      if (!denialExpected) return inSpan(decided);
-      return decided.pipe(
-        Effect.map(Exit.succeed),
-        Effect.catchIf(isForbidden, (error) => Effect.succeed(Exit.fail(error))),
-        inSpan,
-        Effect.flatten,
-      );
-    });
+const failureDecision = (cause: Cause.Cause<unknown>): Decision =>
+  Option.exists(Cause.findErrorOption(cause), isForbidden) ? 'deny' : 'error';
 
-const expectingDenial = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  Effect.provideService(policy, DenialExpected, true);
+/**
+ * Runs `self` as a decision in a `Policy.<policy>` span annotated with it: `allow`, `deny`
+ * (Forbidden) or `error`. A named policy (`record`) enters every open ledger. An `allow` allows the
+ * work of the ledgers opened outside any other policy or combinator: a policy that allows inside a
+ * `not`, or inside a policy that denied, does not. Where a denial is expected, a denied span still
+ * ends successfully so traces only show real failures.
+ */
+const decide = <A, E, R>(
+  policy: string,
+  record: boolean,
+  expectsDenial: boolean,
+  self: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => {
+  const inSpan = Effect.withSpan(
+    `Policy.${policy}`,
+    { attributes: { 'policy.name': policy } },
+    { captureStackTrace: false },
+  );
+  return Effect.flatMap(Evaluation, (evaluation) => {
+    const mark = (decision: Decision) => {
+      for (const ledger of evaluation.ledgers) {
+        if (record) ledger.policies.push({ name: policy, decision });
+      }
+      if (decision === 'allow') for (const ledger of evaluation.allowing) ledger.allowed = true;
+      return Effect.annotateCurrentSpan('policy.decision', decision);
+    };
+    const evaluated = Effect.provideService(self, Evaluation, inside(evaluation, expectsDenial));
+    if (!evaluation.denialExpected)
+      return inSpan(
+        Effect.matchCauseEffect(evaluated, {
+          onSuccess: (value) => Effect.as(mark('allow'), value),
+          onFailure: (cause) =>
+            Effect.andThen(mark(failureDecision(cause)), Effect.failCause(cause)),
+        }),
+      );
+    // A denial is expected: the span ends successfully and carries the denial out as a value.
+    return Effect.flatten(
+      inSpan(
+        Effect.matchCauseEffect(evaluated, {
+          onSuccess: (value): Effect.Effect<Exit.Exit<A, E>> =>
+            Effect.as(mark('allow'), Exit.succeed(value)),
+          onFailure: (cause): Effect.Effect<Exit.Exit<A, E>, E> => {
+            const decision = failureDecision(cause);
+            return decision === 'deny'
+              ? Effect.as(mark(decision), Exit.failCause(cause))
+              : Effect.andThen(mark(decision), Effect.failCause(cause));
+          },
+        }),
+      ),
+    );
+  });
+};
 
 /**
  * Names `self` as the policy `name`. It runs in a `Policy.<name>` span annotated with its decision
- * and counts as an evaluated policy for every open `audit`.
+ * and enters every open ledger; at top level, its success allows the work.
  */
 const named = <A, E, R>(name: string, self: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(Ledgers, (ledgers) => {
-    for (const ledger of ledgers) ledger.push(name);
-    return self.pipe(traced(`Policy.${name}`, name));
-  });
+  decide(name, true, false, self);
 
 /** Succeeds with `first`, or with `second` when `first` is forbidden. Other failures stop there. */
 const any = <A1, E1, R1, A2, E2, R2>(
   first: Effect.Effect<A1, E1, R1>,
   second: Effect.Effect<A2, E2, R2>,
 ) =>
-  expectingDenial(first).pipe(
-    Effect.catchIf(isForbidden, () => expectingDenial(second)),
-    traced('Policy.any', 'any'),
+  decide(
+    'any',
+    false,
+    true,
+    Effect.catchIf(first, isForbidden, () => second),
   );
 
 /** Allows exactly what `policy` forbids, and forbids what it allows. */
 const not = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  expectingDenial(policy).pipe(
-    Effect.matchEffect({
+  decide(
+    'not',
+    false,
+    true,
+    Effect.matchEffect(policy, {
       onFailure: (error) => (isForbidden(error) ? Effect.void : Effect.fail(error)),
       onSuccess: () => Effect.fail(forbidden),
     }),
-    traced('Policy.not', 'not'),
   );
 
 /** Replaces a denial of `self` with `onDenied`, such as a not-found error that does not reveal the resource exists. */
@@ -110,28 +181,37 @@ const withPolicy =
   <A2, E2, R2>(self: Effect.Effect<A2, E2, R2>) =>
     Effect.andThen(policy, self);
 
-/** Runs `self` and returns its result with the names of the policies it evaluated. */
-export const audit = <A, E, R>(self: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(Ledgers, (ledgers) => {
-    const ledger: Array<string> = [];
+/** Runs `self` with a ledger of its own; internal: only `enforce` decides what it means. */
+const audit = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Evaluation, (outer) => {
+    const ledger: Ledger = { policies: [], allowed: false };
     return self.pipe(
-      Effect.provideService(Ledgers, [...ledgers, ledger]),
-      Effect.map((value) => ({ value, policies: ledger })),
+      Effect.provideService(
+        Evaluation,
+        makeEvaluation(
+          [...outer.ledgers, ledger],
+          [...outer.allowing, ledger],
+          outer.denialExpected,
+        ),
+      ),
+      Effect.map((value) => ({ value, policies: ledger.policies, allowed: ledger.allowed })),
     );
   });
 
 /**
- * Runs `self` as `operation` and turns a success without any evaluated policy into a
- * `PolicyNotEvaluated` defect. Transports wrap each request or tool call with it.
+ * Runs `self` as `operation` and turns a success that no policy allowed into a
+ * `PolicyNotEvaluated` defect: one that evaluated no policy, or swallowed the denial of every
+ * policy it evaluated. A defect, not an error: no `catchTag` in the handler can turn it back into
+ * an answer. Transports wrap each request or tool call with it.
  */
 export const enforce =
   (operation: string) =>
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
     audit(self).pipe(
-      Effect.flatMap(({ value, policies }) =>
-        policies.length === 0
-          ? Effect.die(new PolicyNotEvaluated({ operation }))
-          : Effect.succeed(value),
+      Effect.flatMap(({ value, policies, allowed }) =>
+        allowed
+          ? Effect.succeed(value)
+          : Effect.die(new PolicyNotEvaluated({ operation, policies })),
       ),
     );
 
