@@ -6,9 +6,13 @@ service, named and traced policies, combinators and a per-request ledger that re
 nothing authorized. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (everything a use case needs:
-  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), plus what transports use:
-  `enforce`, `Forbidden`, `PolicyNotEvaluated`.
-- `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation, `coverage`).
+  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…) and `skipEnforcement`, plus what
+  transports use: `enforce`, `Authorization`, `Forbidden`, `PolicyNotEvaluated`.
+- `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation,
+  `coverage`) and the HttpRouter one (`enforceRoutes`, `enforceAllRoutes`).
+
+Guides, with short examples: [writing policies](../../docs/policy/policies.md),
+[enforcement](../../docs/policy/enforcement.md), [HTTP](../../docs/policy/http.md).
 
 ## 1. Define your actors
 
@@ -158,6 +162,12 @@ These examples run as a test: [`Readme.test.ts`](src/Readme.test.ts).
 
 ## 4. Enforce: every request evaluates a policy
 
+Every policy requires `Policy.Authorization`: an effect that evaluates one, and that nothing
+enforces, does not compile. A transport discharges it (`HttpPolicy.Enforce`,
+`HttpPolicy.enforceRoutes`, `Policy.enforce`), and `Policy.skipEnforcement(reason)` exempts a whole
+unit of work (a job, a unit test); inside an enforced one it exempts nothing. See
+[enforcement](../../docs/policy/enforcement.md).
+
 `Policy.enforce(operation)(effect)` runs `effect` with a fresh ledger that every named policy
 marks with its decision. If the effect succeeds and no policy allowed it, it dies with
 `PolicyNotEvaluated`: the result was produced without an authorization decision, so it must not be
@@ -195,12 +205,14 @@ expect([...publicEndpoints.keys()]).toEqual(['health.health']); // reviewed publ
 
 ## 5. Testing with a fake actor
 
-Provide any actor with `Access.provide`, and a fake repository when the policy reads one.
+Provide any actor with `Access.provide`, and a fake repository when the policy reads one. A policy
+tested on its own is exempt from enforcement.
 
 ```ts
 it.effect('denies an order of another user', () =>
   Effect.gen(function* () {
     const denied = yield* OrderPolicy.readOwn('order-of-kim').pipe(
+      Policy.skipEnforcement('unit test'),
       Access.provide(UserActor.make({ actorType: 'user', userId: 'sam' })),
       Effect.flip,
     );

@@ -1,6 +1,6 @@
-import { assert, describe, it } from '@effect/vitest';
+import { assert, describe, expectTypeOf, it } from '@effect/vitest';
 import { Effect, Layer, Schema } from 'effect';
-import { HttpRouter, HttpServer } from 'effect/http';
+import { HttpRouter, HttpServer, HttpServerResponse } from 'effect/http';
 import {
   HttpApi,
   HttpApiBuilder,
@@ -108,4 +108,76 @@ describe('HttpPolicy', () => {
       assert.strictEqual(swallowStatus, 500);
     }),
   );
+});
+
+describe('HttpPolicy on HttpRouter routes', () => {
+  const ok = Effect.succeed(HttpServerResponse.text('ok'));
+  /** A route of the application: runs as its actor, and lets a denial fail. */
+  const route = Access.provide(Actor.make({ id: 'alice' }));
+  const routes = Layer.mergeAll(
+    HttpRouter.add('GET', '/documents', route(ok.pipe(Access.withPolicy(readDocuments)))),
+    HttpRouter.add('GET', '/delete', route(ok.pipe(Access.withPolicy(deleteDocuments)))),
+    HttpRouter.add(
+      'GET',
+      '/swallow',
+      route(Effect.ignore(deleteDocuments).pipe(Effect.andThen(ok))),
+    ),
+    HttpRouter.add('GET', '/leak', ok),
+    HttpRouter.add('GET', '/invalid', Effect.succeed(HttpServerResponse.empty({ status: 400 }))),
+    HttpRouter.add('GET', '/health', ok),
+    // An exemption inside the handler exempts nothing: only the transport declares a route public.
+    HttpRouter.add('GET', '/sneaky', ok.pipe(Policy.skipEnforcement('looks public'))),
+  );
+  const options = { public: { 'GET /health': 'Liveness probe' } };
+  const paths = ['/documents', '/delete', '/swallow', '/leak', '/invalid', '/health', '/sneaky'];
+  // An error the route answers itself (400) is not enforced: it passes.
+  const expected = [200, 403, 500, 500, 400, 200, 500];
+  const statusesOf = (app: Layer.Layer<never, never, HttpRouter.HttpRouter>, of = paths) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(app, { disableLogger: true })),
+      ({ handler }) =>
+        Effect.forEach(of, (path) =>
+          Effect.promise(() => handler(new Request(`http://localhost${path}`))).pipe(
+            Effect.map((response) => response.status),
+          ),
+        ),
+      ({ dispose }) => Effect.promise(dispose),
+    );
+
+  it.effect('enforceRoutes guards the routes it is provided to', () =>
+    Effect.gen(function* () {
+      const app = routes.pipe(Layer.provide(HttpPolicy.enforceRoutes(options).layer));
+      assert.deepStrictEqual(yield* statusesOf(app), expected);
+    }),
+  );
+
+  it.effect(
+    'enforceAllRoutes guards every route of the server, even one not provided with it',
+    () =>
+      Effect.gen(function* () {
+        const app = Layer.mergeAll(
+          routes.pipe(Layer.provide(HttpPolicy.enforceAllRoutes(options))),
+          HttpRouter.add('GET', '/late', ok),
+        );
+        assert.deepStrictEqual(yield* statusesOf(app, [...paths, '/late']), [...expected, 500]);
+      }),
+  );
+
+  it('a route that evaluates a policy requires Authorization and lets denials fail: they take both', () => {
+    type Needs<T> = T extends Layer.Layer<infer _A, infer _E, infer R> ? R : never;
+    const guarded = HttpRouter.add(
+      'GET',
+      '/documents',
+      route(ok.pipe(Access.withPolicy(readDocuments))),
+    );
+    expectTypeOf<Needs<typeof guarded>>().toEqualTypeOf<
+      | HttpRouter.HttpRouter
+      | HttpRouter.Request.From<'Requires', Policy.Authorization>
+      | HttpRouter.Request.From<'Error', Policy.Forbidden>
+    >();
+    const provided = guarded.pipe(Layer.provide(HttpPolicy.enforceRoutes().layer));
+    expectTypeOf<Needs<typeof provided>>().toEqualTypeOf<HttpRouter.HttpRouter>();
+    const everywhere = guarded.pipe(Layer.provide(HttpPolicy.enforceAllRoutes()));
+    expectTypeOf<Needs<typeof everywhere>>().toEqualTypeOf<HttpRouter.HttpRouter>();
+  });
 });

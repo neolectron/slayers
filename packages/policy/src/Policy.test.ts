@@ -1,4 +1,4 @@
-import { assert, describe, it } from '@effect/vitest';
+import { assert, describe, expectTypeOf, it } from '@effect/vitest';
 import { Context, Data, Effect, Exit, Layer, Schema, Tracer } from 'effect';
 import * as Policy from './Policy.ts';
 
@@ -13,9 +13,14 @@ const alice = User.make({ id: 'alice', admin: false });
 const admin = User.make({ id: 'root', admin: true });
 const robot = Robot.make({ name: 'cron' });
 
+/** Unit tests evaluate policies on their own, outside any transport that enforces them. */
+const unenforced = Policy.skipEnforcement('unit test');
+
 class Documents extends Context.Service<
   Documents,
-  { readonly ownerOf: (documentId: string) => Effect.Effect<string> }
+  {
+    readonly ownerOf: (documentId: string) => Effect.Effect<string>;
+  }
 >()('@slayers/policy/test/Documents') {
   static readonly layerTest = Layer.succeed(Documents)({
     ownerOf: (documentId) => Effect.succeed(documentId === 'doc-of-alice' ? 'alice' : 'bob'),
@@ -56,9 +61,17 @@ const editDocument = Effect.fn('editDocument')(function* (documentId: string) {
 describe('Policy', () => {
   it.effect('allows what a policy allows and forbids the rest', () =>
     Effect.gen(function* () {
-      const managed = yield* DocumentPolicy.manage.pipe(Access.provide(alice), Effect.exit);
+      const managed = yield* DocumentPolicy.manage.pipe(
+        unenforced,
+        Access.provide(alice),
+        Effect.exit,
+      );
       assert.isTrue(Exit.isSuccess(managed));
-      const denied = yield* DocumentPolicy.manage.pipe(Access.provide(robot), Effect.flip);
+      const denied = yield* DocumentPolicy.manage.pipe(
+        unenforced,
+        Access.provide(robot),
+        Effect.flip,
+      );
       assert.instanceOf(denied, Policy.Forbidden);
     }),
   );
@@ -67,19 +80,16 @@ describe('Policy', () => {
     'denies a resource owned by another actor, as not found when the use case says so',
     () =>
       Effect.gen(function* () {
-        const editResult = yield* editDocument('doc-of-alice').pipe(Access.provide(alice));
-        assert.strictEqual(editResult, 'edited doc-of-alice');
-        const ownerDenied = yield* DocumentPolicy.edit('doc-of-bob').pipe(
-          Access.provide(alice),
-          Effect.flip,
-        );
+        const run =
+          <A, E>(effect: Effect.Effect<A, E, AsActor | Documents | Policy.Authorization>) =>
+          (actor: typeof Actor.Type) =>
+            effect.pipe(unenforced, Access.provide(actor));
+        assert.strictEqual(yield* run(editDocument('doc-of-alice'))(alice), 'edited doc-of-alice');
+        const ownerDenied = yield* Effect.flip(run(DocumentPolicy.edit('doc-of-bob'))(alice));
         assert.instanceOf(ownerDenied, Policy.Forbidden);
-        const hidden = yield* editDocument('doc-of-bob').pipe(Access.provide(alice), Effect.flip);
+        const hidden = yield* Effect.flip(run(editDocument('doc-of-bob'))(alice));
         assert.instanceOf(hidden, DocumentNotFound);
-        const roleDenied = yield* editDocument('doc-of-alice').pipe(
-          Access.provide(robot),
-          Effect.flip,
-        );
+        const roleDenied = yield* Effect.flip(run(editDocument('doc-of-alice'))(robot));
         assert.instanceOf(roleDenied, Policy.Forbidden);
       }).pipe(Effect.provide(Documents.layerTest)),
   );
@@ -89,22 +99,20 @@ describe('Policy', () => {
       const scope = Access.any(
         DocumentPolicy.administer.pipe(Effect.as('all' as const)),
         DocumentPolicy.manage.pipe(Effect.as('own' as const)),
-      );
-      const adminScope = yield* scope.pipe(Access.provide(admin));
-      assert.strictEqual(adminScope, 'all');
-      const aliceScope = yield* scope.pipe(Access.provide(alice));
-      assert.strictEqual(aliceScope, 'own');
+      ).pipe(unenforced);
+      assert.strictEqual(yield* scope.pipe(Access.provide(admin)), 'all');
+      assert.strictEqual(yield* scope.pipe(Access.provide(alice)), 'own');
       const failure = yield* Access.any(
         Effect.fail(new DocumentNotFound({ documentId: 'x' })),
         DocumentPolicy.manage,
-      ).pipe(Access.provide(alice), Effect.flip);
+      ).pipe(unenforced, Access.provide(alice), Effect.flip);
       assert.instanceOf(failure, DocumentNotFound);
     }),
   );
 
   it.effect('inverts a policy with not', () =>
     Effect.gen(function* () {
-      const notAdmin = Access.not(DocumentPolicy.administer);
+      const notAdmin = Access.not(DocumentPolicy.administer).pipe(unenforced);
       const aliceCheck = yield* notAdmin.pipe(Access.provide(alice), Effect.exit);
       assert.isTrue(Exit.isSuccess(aliceCheck));
       const adminError = yield* notAdmin.pipe(Access.provide(admin), Effect.flip);
@@ -146,7 +154,7 @@ describe('Policy', () => {
   );
 
   describe('enforce fails closed when the handler swallows what its policies decided', () => {
-    const leaks = (handler: Effect.Effect<unknown, unknown, AsActor>) =>
+    const leaks = (handler: Effect.Effect<unknown, unknown, AsActor | Policy.Authorization>) =>
       Effect.gen(function* () {
         const exit = yield* handler.pipe(
           Effect.as('leaked'),
@@ -191,8 +199,9 @@ describe('Policy', () => {
 
     it.effect('still allows what a top-level decision allowed', () =>
       Effect.gen(function* () {
-        const allowed = (handler: Effect.Effect<unknown, unknown, AsActor>) =>
-          handler.pipe(Effect.as('ok'), Policy.enforce('documents.ok'), Access.provide(alice));
+        const allowed = (
+          handler: Effect.Effect<unknown, unknown, AsActor | Policy.Authorization>,
+        ) => handler.pipe(Effect.as('ok'), Policy.enforce('documents.ok'), Access.provide(alice));
         // An alternative denied, then the other one allowed.
         assert.strictEqual(
           yield* allowed(Access.any(DocumentPolicy.administer, DocumentPolicy.manage)),
@@ -229,6 +238,46 @@ describe('Policy', () => {
     );
   });
 
+  describe('skipEnforcement', () => {
+    it.effect('runs a whole unit of work without enforcement; its policies still decide', () =>
+      Effect.gen(function* () {
+        const denied = yield* DocumentPolicy.administer.pipe(
+          Policy.skipEnforcement('nightly job'),
+          Access.provide(alice),
+          Effect.flip,
+        );
+        assert.instanceOf(denied, Policy.Forbidden);
+        assert.strictEqual(
+          yield* Effect.succeed('public').pipe(Policy.skipEnforcement('login page')),
+          'public',
+        );
+      }),
+    );
+
+    it.effect('inside an enforced unit of work, exempts nothing', () =>
+      Effect.gen(function* () {
+        // A shared "public" helper called by a handler with no policy of its own.
+        const publicHelper = Effect.succeed('catalog').pipe(Policy.skipEnforcement('public'));
+        const exit = yield* publicHelper.pipe(
+          Effect.as('secret'),
+          Policy.enforce('documents.secret'),
+          Effect.exit,
+        );
+        assert.isTrue(Exit.hasDies(exit), `expected a PolicyNotEvaluated defect, got ${exit}`);
+        // Its policies still count for the unit of work around it.
+        assert.strictEqual(
+          yield* DocumentPolicy.manage.pipe(
+            Policy.skipEnforcement('helper'),
+            Effect.as('ok'),
+            Policy.enforce('documents.ok'),
+            Access.provide(alice),
+          ),
+          'ok',
+        );
+      }),
+    );
+  });
+
   it.effect('traces each decision as allow, deny or error', () =>
     Effect.gen(function* () {
       const spans: Array<Tracer.Span> = [];
@@ -240,9 +289,9 @@ describe('Policy', () => {
         },
       });
       const run = <A, E>(
-        effect: Effect.Effect<A, E, Context.Service.Identifier<typeof Access.CurrentActor>>,
+        effect: Effect.Effect<A, E, AsActor | Policy.Authorization>,
         actor: typeof Actor.Type,
-      ) => effect.pipe(Access.provide(actor), Effect.exit, Effect.withTracer(tracer));
+      ) => effect.pipe(unenforced, Access.provide(actor), Effect.exit, Effect.withTracer(tracer));
 
       yield* run(DocumentPolicy.manage, alice);
       yield* run(DocumentPolicy.manage, robot);
@@ -269,4 +318,19 @@ describe('Policy', () => {
       );
     }),
   );
+});
+
+/** What an effect still requires: it runs only once that is `never`. */
+type Needs<T> = T extends Effect.Effect<infer _A, infer _E, infer R> ? R : never;
+
+describe('compile-time guarantees', () => {
+  it('a policy requires Authorization, which enforcement or an exemption discharges', () => {
+    expectTypeOf<Needs<typeof DocumentPolicy.manage>>().toEqualTypeOf<
+      AsActor | Policy.Authorization
+    >();
+    const enforced = DocumentPolicy.manage.pipe(Policy.enforce('op'));
+    expectTypeOf<Needs<typeof enforced>>().toEqualTypeOf<AsActor>();
+    const exempt = DocumentPolicy.manage.pipe(Policy.skipEnforcement('why'));
+    expectTypeOf<Needs<typeof exempt>>().toEqualTypeOf<AsActor>();
+  });
 });

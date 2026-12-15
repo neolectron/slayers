@@ -175,6 +175,7 @@ describe('README policies', () => {
     Effect.gen(function* () {
       const get = (actor: typeof Actor.Type, orderId: string) =>
         getOrder(orderId).pipe(
+          Policy.enforce('orders.get'),
           Effect.map((order) => order?.id),
           Effect.catchTag('OrderNotFound', () => Effect.succeed('not found')),
           Access.provide(actor),
@@ -202,6 +203,7 @@ describe('README policies', () => {
     Effect.gen(function* () {
       const list = (actor: typeof Actor.Type) =>
         listOrders().pipe(
+          Policy.enforce('orders.list'),
           Effect.map((found) => found.map((order) => order.id)),
           orForbidden,
           Access.provide(actor),
@@ -220,9 +222,9 @@ describe('README policies', () => {
   it.effect('refund: an admin in person, not an agent acting for one', () =>
     Effect.gen(function* () {
       const answers = yield* Effect.forEach([admin, agentForAdmin], (actor) =>
-        orForbidden(OrderPolicy.refund.pipe(Effect.as('allow' as const))).pipe(
-          Access.provide(actor),
-        ),
+        orForbidden(
+          OrderPolicy.refund.pipe(Effect.as('allow' as const), Policy.enforce('orders.refund')),
+        ).pipe(Access.provide(actor)),
       );
       assert.deepStrictEqual(answers, ['allow', 'forbidden']);
     }).pipe(Effect.provide(StorageTest)),
