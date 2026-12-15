@@ -66,3 +66,5 @@ The types prove every policy runs under enforcement. They can't see a route that
 policy at all, nor a denial swallowed inside: that is what the ledger (500) and `coverage` catch.
 To make "this route reads orders without a policy" a type error too, protect the service it reads:
 [protected services](permits.md).
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).

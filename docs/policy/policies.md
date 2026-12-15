@@ -75,3 +75,5 @@ const listScope = Access.named(
   ),
 );
 ```
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).

@@ -95,3 +95,5 @@ it.effect('refuses an answer no policy allowed', () =>
   }),
 );
 ```
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).
