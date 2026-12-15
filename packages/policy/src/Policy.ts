@@ -215,18 +215,6 @@ export const enforce =
       ),
     );
 
-/**
- * `Access.policy(name, allows)`: allows the current actor when `allows` holds. `allows` is a
- * predicate over the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
- */
-export interface PolicyConstructor<Actor, Current> {
-  (name: string, allows: (actor: Actor) => boolean): Effect.Effect<void, Forbidden, Current>;
-  <E, R>(
-    name: string,
-    allows: Effect.Effect<boolean, E, R>,
-  ): Effect.Effect<void, E | Forbidden, R | Current>;
-}
-
 /** The identifier of an application's current-actor service, branded by its actor type. */
 export interface CurrentActor<Actor> {
   readonly [CurrentActorTypeId]: Actor;
@@ -267,19 +255,6 @@ export const make = <
     return Effect.isEffect(roles) ? roles : Effect.succeed(roles);
   };
 
-  // Typed by `PolicyConstructor`; inside, both forms are an effect of unknowns.
-  const policy = (
-    name: string,
-    allows: ((actor: S['Type']) => boolean) | Effect.Effect<boolean, unknown, unknown>,
-  ) =>
-    named(
-      name,
-      Effect.flatMap(
-        Effect.isEffect(allows) ? allows : Effect.map(CurrentActor, allows),
-        (allowed) => (allowed ? Effect.void : Effect.fail(forbidden)),
-      ),
-    );
-
   return {
     /** The service holding the actor a request, a tool call or a job runs as. */
     CurrentActor,
@@ -305,22 +280,15 @@ export const make = <
       <A, E, R>(self: Effect.Effect<A, E, R>) =>
         Effect.provideService(self, CurrentActor, actor),
     /**
-     * The policy `name`: allows the current actor when `allows` holds. `allows` is a predicate over
-     * the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
+     * The policy `name`: allows when the effect `allows` succeeds with `true`, denies with
+     * `Forbidden` when it succeeds with `false`. Read the actor with `Access.currentActor`, its roles
+     * with `Access.currentActor.hasRole`, and anything else (an owner from your database) with your
+     * own services.
      */
-    policy: policy as unknown as PolicyConstructor<S['Type'], CurrentActor<S['Type']>>,
-    /** The policy `name`: allows the current actor when the effect `allows` returns for it succeeds with true. */
-    policyEffect: <E, R>(
-      name: string,
-      allows: (actor: S['Type']) => Effect.Effect<boolean, E, R>,
-    ) =>
+    policy: <E, R>(name: string, allows: Effect.Effect<boolean, E, R>) =>
       named(
         name,
-        Effect.flatMap(CurrentActor, (actor) =>
-          Effect.flatMap(allows(actor), (allowed) =>
-            allowed ? Effect.void : Effect.fail(forbidden),
-          ),
-        ),
+        Effect.flatMap(allows, (allowed) => (allowed ? Effect.void : Effect.fail(forbidden))),
       ),
     /** Names any effect as the policy `name`: its span, its decision, and it counts for `enforce`. */
     named,

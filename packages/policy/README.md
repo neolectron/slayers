@@ -45,18 +45,17 @@ takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` 
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
-| Member                                 | What it is                                                                 |
-| -------------------------------------- | -------------------------------------------------------------------------- |
-| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.     |
-| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`. |
-| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                       |
-| `Access.policy(name, allows)`          | A named policy from an `Effect<boolean>` or a predicate over the actor.    |
-| `Access.policyEffect(name, allows)`    | A named policy from `(actor) => Effect<boolean>`.                          |
-| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                     |
-| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                            |
-| `Access.not(policy)`                   | Allows what `policy` forbids.                                              |
-| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.          |
-| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.        |
+| Member                                 | What it is                                                                       |
+| -------------------------------------- | -------------------------------------------------------------------------------- |
+| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.           |
+| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.       |
+| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                             |
+| `Access.policy(name, allows)`          | A named policy: allows when the `Effect<boolean>` `allows` succeeds with `true`. |
+| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                           |
+| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                                  |
+| `Access.not(policy)`                   | Allows what `policy` forbids.                                                    |
+| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.                |
+| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.              |
 
 ## 2. Define policies
 
@@ -98,6 +97,10 @@ export const OrderPolicy = {
 };
 ```
 
+A policy is always `Access.policy(name, Effect<boolean>)`: one shape, whatever it reads. More
+recipes: [writing policies](../../docs/policy/policies.md).
+
+- A **field check** maps the actor: `Effect.map(Access.currentActor, (a) => a.actorType === 'user')`.
 - A **role check** gives `Access.policy` an `Effect<boolean>`: `Access.currentActor.hasRole('admin')`.
 - An **ownership check** is an effect that reads data: `readOwn` compares the order's owner with
   the actor's own `userId` field. A system actor has none, and the type makes you handle it.
