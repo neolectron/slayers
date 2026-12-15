@@ -20,10 +20,13 @@ class Documents extends Context.Service<
   Documents,
   {
     readonly ownerOf: (documentId: string) => Effect.Effect<string>;
+    /** Protected: only answers what a policy allowed. */
+    readonly read: (documentId: string) => Effect.Effect<string, never, Policy.Permit>;
   }
 >()('@slayers/policy/test/Documents') {
   static readonly layerTest = Layer.succeed(Documents)({
     ownerOf: (documentId) => Effect.succeed(documentId === 'doc-of-alice' ? 'alice' : 'bob'),
+    read: (documentId) => Policy.protect(Effect.succeed(`content of ${documentId}`)),
   });
 }
 
@@ -278,6 +281,42 @@ describe('Policy', () => {
     );
   });
 
+  describe('Permit', () => {
+    it.effect('withPolicy grants it to protected services, once its policy allowed', () =>
+      Effect.gen(function* () {
+        const read = Documents.use((documents) => documents.read('doc-of-alice')).pipe(
+          Access.withPolicy(DocumentPolicy.manage),
+          unenforced,
+        );
+        assert.strictEqual(yield* read.pipe(Access.provide(alice)), 'content of doc-of-alice');
+        assert.instanceOf(yield* Effect.flip(read.pipe(Access.provide(robot))), Policy.Forbidden);
+      }).pipe(Effect.provide(Documents.layerTest)),
+    );
+
+    it.effect('withPolicy grants none to an effect that no named policy allowed', () =>
+      Effect.gen(function* () {
+        let read = false;
+        const reading = Effect.sync(() => {
+          read = true;
+        }).pipe(Policy.protect);
+        for (const notAPolicy of [
+          Effect.void,
+          Effect.ignore(DocumentPolicy.administer),
+          Access.not(DocumentPolicy.manage).pipe(Effect.ignore),
+        ]) {
+          const exit = yield* reading.pipe(
+            Access.withPolicy(notAPolicy),
+            unenforced,
+            Access.provide(alice),
+            Effect.exit,
+          );
+          assert.isTrue(Exit.hasDies(exit), `expected a defect, got ${exit}`);
+        }
+        assert.isFalse(read, 'the protected effect never ran');
+      }),
+    );
+  });
+
   it.effect('traces each decision as allow, deny or error', () =>
     Effect.gen(function* () {
       const spans: Array<Tracer.Span> = [];
@@ -324,6 +363,8 @@ describe('Policy', () => {
 type Needs<T> = T extends Effect.Effect<infer _A, infer _E, infer R> ? R : never;
 
 describe('compile-time guarantees', () => {
+  const read = Documents.use((documents) => documents.read('doc'));
+
   it('a policy requires Authorization, which enforcement or an exemption discharges', () => {
     expectTypeOf<Needs<typeof DocumentPolicy.manage>>().toEqualTypeOf<
       AsActor | Policy.Authorization
@@ -332,5 +373,28 @@ describe('compile-time guarantees', () => {
     expectTypeOf<Needs<typeof enforced>>().toEqualTypeOf<AsActor>();
     const exempt = DocumentPolicy.manage.pipe(Policy.skipEnforcement('why'));
     expectTypeOf<Needs<typeof exempt>>().toEqualTypeOf<AsActor>();
+  });
+
+  it('a protected service requires a Permit, which only withPolicy grants', () => {
+    expectTypeOf<Needs<typeof read>>().toEqualTypeOf<Documents | Policy.Permit>();
+    const enforcedOnly = read.pipe(Policy.enforce('op'));
+    expectTypeOf<Needs<typeof enforcedOnly>>().toEqualTypeOf<Documents | Policy.Permit>();
+    const policyBefore = Effect.andThen(DocumentPolicy.manage, read);
+    expectTypeOf<Needs<typeof policyBefore>>().toExtend<
+      Policy.Permit | AsActor | Documents | Policy.Authorization
+    >();
+    expectTypeOf<Policy.Permit>().toExtend<Needs<typeof policyBefore>>();
+    const getDocument = Effect.fn('getDocument')(function* () {
+      return yield* read;
+    }, Access.withPolicy(DocumentPolicy.manage));
+    expectTypeOf<Needs<ReturnType<typeof getDocument>>>().toEqualTypeOf<
+      Documents | AsActor | Policy.Authorization
+    >();
+    const publicRule = read.pipe(Access.withPolicy(Access.named('public:docs', Effect.void)));
+    expectTypeOf<Needs<typeof publicRule>>().toEqualTypeOf<Documents | Policy.Authorization>();
+    const wrapped = read.pipe(Access.withPolicy(DocumentPolicy.manage));
+    expectTypeOf<Needs<typeof wrapped>>().toEqualTypeOf<
+      Documents | AsActor | Policy.Authorization
+    >();
   });
 });

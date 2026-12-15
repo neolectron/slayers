@@ -40,8 +40,9 @@ interface Ledger {
   allowed: boolean;
 }
 
-/** Brands what only this module builds, so no one can provide `Authorization`. */
+/** Brands what only this module builds, so no one can provide `Authorization` or `Permit`. */
 const EvaluationTypeId: unique symbol = Symbol('@slayers/policy/Evaluation');
+const PermitTypeId: unique symbol = Symbol('@slayers/policy/Permit');
 
 /** Where a decision is made. */
 interface Evaluation {
@@ -186,11 +187,43 @@ const denyAs =
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
     Effect.catchIf(self, isForbidden, () => Effect.fail(onDenied()));
 
-/** Runs `policy` before `self`; pipeable onto a use case or an `Effect.fn`. */
+/**
+ * The proof that a policy allowed what runs: a service that `protect`s its methods requires it,
+ * and only `withPolicy` grants it, once a policy allowed. A use case that reaches a protected
+ * service without a policy is a type error. Only this library can build one.
+ */
+export class Permit extends Context.Service<
+  Permit,
+  { readonly [PermitTypeId]: typeof PermitTypeId }
+>()('@slayers/policy/Permit') {}
+
+const permit = Permit.of({ [PermitTypeId]: PermitTypeId });
+
+/**
+ * Requires a `Permit` to run `self`: wrap the methods of a service that must only answer what a
+ * policy allowed, such as a repository.
+ */
+export const protect = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R | Permit> =>
+  Effect.andThen(Permit, self);
+
+/**
+ * Runs `policy` before `self`, and grants `self` the `Permit` protected services require once a
+ * named policy in `policy` allowed. A `policy` that succeeds without one (`Effect.void`, a
+ * swallowed denial) dies with `PolicyNotEvaluated` before `self` runs. Pipeable onto a use case or
+ * an `Effect.fn`.
+ */
 const withPolicy =
   <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  <A2, E2, R2>(self: Effect.Effect<A2, E2, R2>) =>
-    Effect.andThen(policy, self);
+  <A2, E2, R2>(
+    self: Effect.Effect<A2, E2, R2>,
+  ): Effect.Effect<A2, E | E2, Exclude<R, Authorization> | Exclude<R2, Permit> | Authorization> =>
+    Effect.flatMap(Authorization, (outer) =>
+      Effect.flatMap(audited(policy, Option.some(outer)), ({ allowed, policies }) =>
+        allowed
+          ? Effect.provideService(self, Permit, permit)
+          : Effect.die(new PolicyNotEvaluated({ operation: 'withPolicy', policies })),
+      ),
+    );
 
 /** The audit of `self` run inside `outer` (none at the top), recording into a ledger of its own. */
 const audited = <A, E, R>(self: Effect.Effect<A, E, R>, outer: Option.Option<Evaluation>) => {
@@ -288,9 +321,9 @@ export const make = <
     `${options.key}/CurrentActor`,
   );
 
-  const rolesOf = (
-    actor: S['Type'],
-  ): Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements> => {
+  type Roles = Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements>;
+
+  const rolesOf = (actor: S['Type']): Roles => {
     const roles = options.roles?.(actor) ?? [];
     return Effect.isEffect(roles) ? roles : Effect.succeed(roles);
   };
@@ -317,7 +350,9 @@ export const make = <
     /** Runs `self` as `actor`. */
     provide:
       (actor: S['Type']) =>
-      <A, E, R>(self: Effect.Effect<A, E, R>) =>
+      <A, E, R>(
+        self: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, E, Exclude<R, CurrentActor<S['Type']>>> =>
         Effect.provideService(self, CurrentActor, actor),
     /**
      * The policy `name`: allows when the effect `allows` succeeds with `true`, denies with
@@ -341,7 +376,10 @@ export const make = <
     not,
     /** Replaces a denial with `onDenied`, such as a not-found error that hides that the resource exists. */
     denyAs,
-    /** Runs `policy` before `self`; pipeable onto a use case or the last argument of an `Effect.fn`. */
+    /**
+     * Runs `policy` before `self` and grants `self` the `Permit` that protected services require;
+     * pipeable onto a use case or the last argument of an `Effect.fn`.
+     */
     withPolicy,
   };
 };
