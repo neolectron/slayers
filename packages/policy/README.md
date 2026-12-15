@@ -6,9 +6,15 @@ service, named and traced policies, combinators and a per-request ledger that re
 nothing authorized. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (everything a use case needs:
-  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `currentActor`…), plus what transports use:
-  `enforce`, `audit`, `Forbidden`, `PolicyNotEvaluated`.
-- `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation, `coverage`).
+  `policy`, `any`, `not`, `denyAs`, `withPolicy`, `RolesCache`, `currentActor`…), `protect` and
+  `skipEnforcement`, plus what transports use: `enforce`, `Forbidden`, `PolicyNotEvaluated`.
+- `@slayers/policy/http`: the HttpApi adapter (`Enforce` middleware, `Public` annotation,
+  `coverage`) and the HttpRouter one (`enforceRoutes`, `enforceAllRoutes`).
+
+Guides, with short examples: [enforcement](../../docs/policy/enforcement.md),
+[writing policies](../../docs/policy/policies.md), [HTTP](../../docs/policy/http.md),
+[protected services](../../docs/policy/permits.md),
+[roles](../../docs/policy/roles.md). The words they use: [glossary](GLOSSARY.md).
 
 ## 1. Define your actors
 
@@ -41,22 +47,24 @@ export const Access = Policy.make({
 
 On the current actor, `yield* Access.currentActor.hasRole('admin')` is then typed with your roles
 (`hasRole('owner')` is a type error here) and needs what `roles` needs. Without `roles`, `hasRole`
-takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too.
+takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too. Each
+check loads them, unless you provide an `Access.RolesCache` adapter where it should apply: yours,
+or `Access.rolesInMemory` ([roles](../../docs/policy/roles.md)).
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
-| Member                                 | What it is                                                                 |
-| -------------------------------------- | -------------------------------------------------------------------------- |
-| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.     |
-| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`. |
-| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                       |
-| `Access.policy(name, allows)`          | A named policy from an `Effect<boolean>` or a predicate over the actor.    |
-| `Access.policyEffect(name, allows)`    | A named policy from `(actor) => Effect<boolean>`.                          |
-| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                     |
-| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                            |
-| `Access.not(policy)`                   | Allows what `policy` forbids.                                              |
-| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.          |
-| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first; the last argument of an `Effect.fn`.        |
+| Member                                 | What it is                                                                                |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Access.currentActor`                  | `Effect<Actor, never, CurrentActor>`: your actor, with all its fields.                    |
+| `Access.currentActor.hasRole('admin')` | `Effect<boolean>`: whether it holds one of these roles, read with `roles`.                |
+| `Access.provide(actor)`                | Pipeable: runs an effect as `actor`.                                                      |
+| `Access.policy(name, allows)`          | A named policy: allows when the `Effect<boolean>` `allows` succeeds with `true`.          |
+| `Access.named(name, effect)`           | Names any effect as a policy, keeping what it returns.                                    |
+| `Access.any(first, second)`            | `first`, or `second` when `first` is forbidden.                                           |
+| `Access.not(policy)`                   | Allows what `policy` forbids.                                                             |
+| `Access.denyAs(() => error)`           | Pipeable: replaces a denial with your error, such as a not found.                         |
+| `Access.withPolicy(policy)`            | Pipeable: runs `policy` first and grants a `Permit`; the last argument of an `Effect.fn`. |
+| `Access.RolesCache`                    | The port roles are read through: provide your cache adapter, or `Access.rolesInMemory`.   |
 
 ## 2. Define policies
 
@@ -98,6 +106,9 @@ export const OrderPolicy = {
 };
 ```
 
+A policy is always `Access.policy(name, Effect<boolean>)`: one shape, whatever it reads.
+
+- A **field check** maps the actor: `Effect.map(Access.currentActor, (a) => a.actorType === 'user')`.
 - A **role check** gives `Access.policy` an `Effect<boolean>`: `Access.currentActor.hasRole('admin')`.
 - An **ownership check** is an effect that reads data: `readOwn` compares the order's owner with
   the actor's own `userId` field. A system actor has none, and the type makes you handle it.
@@ -155,11 +166,19 @@ These examples run as a test: [`Readme.test.ts`](src/Readme.test.ts).
 
 ## 4. Enforce: every request evaluates a policy
 
+Every policy requires `Policy.Authorization`: an effect that evaluates one, and that nothing
+enforces, does not compile. A transport discharges it (`HttpPolicy.Enforce`,
+`HttpPolicy.enforceRoutes`, `Policy.enforce`), and `Policy.skipEnforcement(reason)` exempts a whole unit
+of work (a job, a unit test); inside an enforced one it exempts nothing. See [enforcement](../../docs/policy/enforcement.md).
+
 `Policy.enforce(operation)(effect)` runs `effect` with a fresh ledger that every named policy
-marks. If the effect succeeds and no policy was evaluated, it dies with `PolicyNotEvaluated`: the
-result was produced without an authorization decision, so it must not be sent. Failures (a denial,
-an invalid payload) pass through. `Policy.audit(effect)` returns `{ value, policies }` for
-transports that report the defect themselves (an MCP dispatcher, a tool loop).
+marks with its decision. If the effect succeeds and no policy allowed it, it dies with
+`PolicyNotEvaluated`: the result was produced without an authorization decision, so it must not be
+sent. It is a defect, not an error, so no `catchTag` in a handler can turn it back into an answer. That covers a handler that evaluated no policy, and one that caught a denial and answered
+anyway (`Effect.ignore`, a broad `Effect.catch`): to fall back on another policy, use
+`Access.any`. Only a decision at the top of the use case counts: a policy that allows inside a
+`not`, or inside another policy that denied, does not. Failures (a denial, an invalid payload)
+pass through.
 
 ### HttpApi
 
@@ -188,12 +207,14 @@ expect([...publicEndpoints.keys()]).toEqual(['health.health']); // reviewed publ
 
 ## 5. Testing with a fake actor
 
-Provide any actor with `Access.provide`, and a fake repository when the policy reads one.
+Provide any actor with `Access.provide`, and a fake repository when the policy reads one. A policy
+tested on its own is exempt from enforcement.
 
 ```ts
 it.effect('denies an order of another user', () =>
   Effect.gen(function* () {
     const denied = yield* OrderPolicy.readOwn('order-of-kim').pipe(
+      Policy.skipEnforcement('unit test'),
       Access.provide(UserActor.make({ actorType: 'user', userId: 'sam' })),
       Effect.flip,
     );

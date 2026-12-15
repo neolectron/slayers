@@ -22,6 +22,7 @@ import { NodeHttpServer, NodeRuntime } from '@effect/platform-node';
 import { HttpLogger, makeDebugLayer, PrettyLogger, ServiceMap } from '@slayers/effect-debug';
 import * as EffectKysely from '@slayers/effect-kysely';
 import * as Policy from '@slayers/policy';
+import * as HttpPolicy from '@slayers/policy/http';
 import * as TailSampling from '@slayers/tail-sampling';
 import { Context, Data, Effect, Layer, Schema } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
@@ -73,7 +74,10 @@ const ownerOf = (id: number) =>
 
 const OrderPolicy = {
   /** Signed in: a plain predicate over the actor. */
-  signedIn: Access.policy('order:list', (actor) => actor.actorType === 'user'),
+  signedIn: Access.policy(
+    'order:list',
+    Effect.map(Access.currentActor, (actor) => actor.actorType === 'user'),
+  ),
   /** One's own order: it reads the database, so it is an effect that requires `Database`. */
   read: (id: number) =>
     Access.policy(
@@ -112,6 +116,8 @@ const currentUser = Effect.map(HttpServerRequest.HttpServerRequest, (request) =>
 });
 
 const Routes = Layer.mergeAll(
+  // Enforced: the route compiles only under `enforceRoutes`, which answers a 500 if no policy
+  // allowed the request and a 403 to a denial. Its other errors are the route's to answer.
   HttpRouter.add(
     'GET',
     '/orders/:id',
@@ -125,11 +131,10 @@ const Routes = Layer.mergeAll(
     }).pipe(
       Effect.catchTags({
         OrderNotFound: () => Effect.succeed(HttpServerResponse.empty({ status: 404 })),
-        Forbidden: () => Effect.succeed(HttpServerResponse.empty({ status: 403 })),
         SchemaError: () => Effect.succeed(HttpServerResponse.empty({ status: 400 })),
       }),
     ),
-  ),
+  ).pipe(Layer.provide(HttpPolicy.enforceRoutes().layer)),
   // Health checks are never kept by chance; a failing one still is.
   HttpRouter.add(
     'GET',

@@ -202,6 +202,8 @@ A policy's requirements (the current actor,`OrderService`…) show up in the typ
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
 `HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and `HttpPolicy.coverage(Api)` lists the endpoints it does not guard, for a test. [More](packages/policy/README.md).
 
+A policy that nothing enforces is a type error, and so is a protected service reached without one: [docs/policy](docs/policy/enforcement.md).
+
 ## Tail-sampler
 
 Keep the traces that matter, whole, in whatever exporter you use.
