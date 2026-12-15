@@ -1,0 +1,12 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@4.1.0/schema.json",
+  "changelog": ["@changesets/changelog-github", { "repo": "neolectron/slayers" }],
+  "commit": false,
+  "fixed": [],
+  "linked": [],
+  "access": "public",
+  "privatePackages": { "version": false, "tag": false },
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "ignore": []
+}

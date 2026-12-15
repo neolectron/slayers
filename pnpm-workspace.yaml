@@ -3,6 +3,8 @@ packages:
   - examples/*
 
 catalog:
+  '@changesets/cli': 3.2.0
+  '@changesets/changelog-github': 2.0.1
   typescript: 7.0.2
   '@effect/tsgo': 0.76.2
   '@effect/language-service': 0.87.5

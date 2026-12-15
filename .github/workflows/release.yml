@@ -1,0 +1,71 @@
+name: release
+
+# The only publish path. Every push to main runs it:
+#
+# - Changesets pending: opens or updates the "chore: version packages" pull request.
+# - None pending (that pull request was just merged): publishes the package versions npm does not
+#   have yet, pushes their tags and creates one GitHub release per package.
+#
+# See PUBLISHING.md.
+
+on:
+  push:
+    branches: [main]
+
+# One release at a time; never cancel a publish halfway through.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# contents: write       version branch, release tags, GitHub releases
+# pull-requests: write  the "chore: version packages" pull request
+# id-token: write       npm provenance and trusted publishing (OIDC)
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          registry-url: https://registry.npmjs.org/
+
+      - run: pnpm install --frozen-lockfile
+
+      # Format, lint, typecheck, test, build and the release manifest preflight, then the packed
+      # tarballs in a clean consumer: nothing is published from a commit that fails them.
+      - run: pnpm check
+      - run: pnpm release:smoke
+
+      # A pull request opened with GITHUB_TOKEN does not trigger workflows, so CI would not run on
+      # the version pull request. Set the CHANGESETS_TOKEN secret (fine-grained PAT on this
+      # repository, Contents and Pull requests: read and write) to fix that; without it the action
+      # falls back to GITHUB_TOKEN.
+      - name: Open the version pull request, or publish
+        # v2 is the action for @changesets/cli 3.
+        uses: changesets/action@v2
+        with:
+          github-token: ${{ secrets.CHANGESETS_TOKEN || github.token }}
+          pr-title: 'chore: version packages'
+          commit-message: 'chore: version packages'
+          version-script: pnpm changeset:version
+          publish-script: pnpm exec changeset publish
+          create-github-releases: true
+        env:
+          # @changesets/changelog-github reads pull requests and authors with it.
+          GITHUB_TOKEN: ${{ secrets.CHANGESETS_TOKEN || github.token }}
+          # With npm trusted publishing configured for each package, the OIDC token authenticates
+          # the publish and NPM_TOKEN can stay unset. Until then, an NPM_TOKEN secret (granular
+          # token with publish rights on @slayers) does.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
