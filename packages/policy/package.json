@@ -2,6 +2,7 @@
   "name": "@slayers/policy",
   "version": "0.1.0",
   "description": "Authorization for Effect applications: actors, named policies, decision tracing and per-request enforcement.",
+  "license": "MIT",
   "author": "neolectron",
   "repository": {
     "type": "git",
@@ -11,7 +12,9 @@
   "files": [
     "dist",
     "src",
-    "!src/**/*.test.ts"
+    "!src/**/*.test.ts",
+    "README.md",
+    "LICENSE"
   ],
   "type": "module",
   "sideEffects": false,

@@ -227,3 +227,7 @@ HttpRouter.add('GET', '/health', check.pipe(TailSampling.drop)); // never kept b
 Otherwise it is dropped when its root span ends. Only the traces not drawn are held, at most
 `EFFECT_SAMPLE_SLOW` long and 512 spans and logs each. The root span says why
 (`tail_sampling.reason`). Under it, `effect-debug`'s dashboard keeps the same traces and the terminal still prints them all. [More](packages/tail-sampling/README.md).
+
+## License
+
+[MIT](LICENSE)
