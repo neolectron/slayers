@@ -101,3 +101,5 @@ HttpRouter.add(
 ```
 
 `Policy.Required` still makes a route that reads guarded data without a policy a type error.
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).

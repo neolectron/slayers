@@ -74,3 +74,5 @@ orders.find(id).pipe(
 Keep policies returning `true`/`false` rather than failing with their own errors: `any` tries the
 second alternative only on a denial, and the same policy may answer 404 in one use case and 403 in
 another.
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).
