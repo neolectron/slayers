@@ -77,3 +77,5 @@ const RedisRolesLive = Layer.effect(
 
 With a 1 ms query and 3 checks, `rolesInMemory` takes a request from 3.3 ms to 1.1 ms
 ([benchmarks](../benchmarks/policy.md)).
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).

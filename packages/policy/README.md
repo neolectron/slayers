@@ -12,6 +12,7 @@ reaching your data without one is a type error. Its only (peer) dependency is `e
 Guides, with short examples: [writing policies](../../docs/policy/policies.md),
 [guarding your data](../../docs/policy/guarded.md), [HTTP](../../docs/policy/http.md),
 [roles](../../docs/policy/roles.md).
+The words they use: [glossary](GLOSSARY.md).
 
 ## 1. Define your actors
 
