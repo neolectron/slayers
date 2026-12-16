@@ -9,7 +9,7 @@ Small focused packages for [Effect](https://effect.website). Each one is a servi
 | [`@slayers/effect-debug`](packages/effect-debug)   | Span trees in your terminal, a live dashboard and an MCP server for your agent, and a map of your services and layers. |
 | [`@slayers/tail-sampling`](packages/tail-sampling) | Tail sampling for any exporter: failed, slow and marked traces kept whole, as soon as it is known.                     |
 | [`@slayers/effect-kysely`](packages/effect-kysely) | Kysely queries as Effects: typed SQL errors, cancellable queries, nested transactions.                                 |
-| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and per-request enforcement.                                         |
+| [`@slayers/policy`](packages/policy)               | Authorization: actors, named and traced policies, and data that requires one.                                          |
 
 ## Effect-debug
 

@@ -89,3 +89,5 @@ const nightlyCleanup = OrderRepo.use((orders) => orders.purgeExpired()).pipe(
 - A `Policy.Required` says _a_ policy allowed, not which one: choosing the right one stays a review
   question.
 - It guards the methods you flag, and nothing else.
+
+Terms: [glossary](../../packages/policy/GLOSSARY.md).
