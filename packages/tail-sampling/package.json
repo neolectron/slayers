@@ -1,6 +1,6 @@
 {
   "name": "@slayers/tail-sampling",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tail sampling for Effect: every exporter keeps the traces that failed, ran slow or were marked, and a share of the rest, decided as soon as it is known.",
   "keywords": [
     "effect",
