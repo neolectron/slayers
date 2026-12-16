@@ -52,14 +52,17 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json",
-    "prepack": "pnpm run build"
+    "typecheck": "effect-tsgo tsrs --noEmit --checkers 1 -p tsconfig.json && effect-tsgo tsrs --noEmit --checkers 1 -p bench/tsconfig.json",
+    "prepack": "pnpm run build",
+    "bench": "bench/run.sh"
   },
   "devDependencies": {
     "@effect/language-service": "catalog:",
     "@effect/tsgo": "catalog:",
     "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
     "effect": "catalog:",
+    "mitata": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
