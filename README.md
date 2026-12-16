@@ -202,7 +202,7 @@ Effect.gen(function* () {
 A policy's requirements (the current actor,`OrderService`…) show up in the type of the Effect that yields it, so a missing one is a type error. [More](packages/policy/README.md)
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
-[More](packages/policy/README.md).
+With `HttpApi`, an optional gate authenticates each request and runs the policy each endpoint declares, before the handler; a test lists the endpoints that declare none. [More](docs/policy/http.md).
 
 ## Tail-sampler
 
