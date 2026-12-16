@@ -1,8 +1,17 @@
-# HTTP: the gate
+[Documentation](README.md) › HTTP gate
 
-An optional `HttpApi` middleware that authenticates each request and runs the policy its endpoint
-declares, **before** the handler. One middleware, so authentication and policy always run in that
-order.
+# HTTP gate
+
+An optional `HttpApi` middleware. For each request of the endpoints it guards, it authenticates,
+provides the actor, runs the policy the endpoint declares, then the handler. One middleware, so
+these always run in that order.
+
+```
+authenticate            → fails: your error (e.g. 401)
+provide the actor       → handlers read it with Access.currentActor
+run its Requires policy → denies: 403 · none declared: 500 (PolicyNotDeclared)
+handler                 → its own withPolicy checks still apply
+```
 
 ## Build it once
 
@@ -10,96 +19,107 @@ order.
 // http-access.ts
 import * as HttpPolicy from '@slayers/policy/http';
 
-class Unauthorized extends Schema.TaggedError<Unauthorized>()(
-  'Unauthorized',
-  {},
-  { httpApiStatus: 401 },
-) {}
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()('Unauthorized', {}, { httpApiStatus: 401 }) {}
 
 export const Gate = HttpPolicy.makeGate(Access, {
   error: Unauthorized,
-  // your code: read the request, return the actor, or fail
-  authenticate: Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const token = request.headers['authorization'];
-    if (token === undefined) return yield* new Unauthorized();
-    return yield* Sessions.actorOf(token);
-  }),
+  authenticate: …, // an Effect that reads the request and returns the actor
 });
 ```
+
+`authenticate` is yours: Bearer tokens, API keys, cookies, webhooks. See [Authentication](authentication.md).
 
 ## Declare a policy per endpoint
 
 ```ts
+// api.ts
 const OrdersGroup = HttpApiGroup.make('orders')
+  .add(HttpApiEndpoint.get('list', '/orders', { success: Schema.Array(Order) }))
   .add(HttpApiEndpoint.get('get', '/orders/:id', { success: Order, error: OrderNotFound }))
+  // one endpoint: its own policy
   .add(
     HttpApiEndpoint.get('stats', '/orders/stats', { success: Stats }).annotate(
       HttpPolicy.Requires,
       OrderPolicy.admin,
     ),
   )
-  .annotateEndpoints(HttpPolicy.Requires, OrderPolicy.signedIn) // every endpoint of the group
+  // every other endpoint of the group
+  .annotateEndpoints(HttpPolicy.Requires, OrderPolicy.signedIn)
   .middleware(Gate.Middleware);
 
-// Public endpoints: a group without the gate.
+// public endpoints: a group without the gate, with the reason
 const HealthGroup = HttpApiGroup.make('health')
   .add(HttpApiEndpoint.get('health', '/health', { success: Schema.String }))
   .annotateEndpoints(HttpPolicy.Public, { reason: 'Liveness probe' });
 
 export const Api = HttpApi.make('api').add(OrdersGroup).add(HealthGroup);
 
+// server.ts
 const ApiLive = HttpApiBuilder.layer(Api).pipe(
   Layer.provide([OrdersLive, HealthLive]),
-  Layer.provide(Gate.layer), // with what `authenticate` needs (Sessions…)
+  Layer.provide(Gate.layer), // plus whatever `authenticate` needs: Sessions.layer, Redis.layer…
 );
 ```
 
-For each request of a gated endpoint:
+## Route policy vs use-case policy
 
+The route policy runs before the handler, so it sees the actor, not the data the handler will load.
+Use both:
+
+```ts
+// the gate: a coarse check, before anything runs
+.annotateEndpoints(HttpPolicy.Requires, OrderPolicy.signedIn)
+
+// the use case: the fine check, on the data, guarded by Policy.Required
+orders.find(id).pipe(Access.withPolicy(OrderPolicy.readOwn(id)), Access.denyAs(() => new OrderNotFound({ id })));
 ```
-authenticate            → fails: your error (401)
-provide the actor       → handlers read it with Access.currentActor
-run its Requires policy → denies: 403 · none declared: 500 (PolicyNotDeclared)
-handler
+
+## Several gates
+
+One per kind of caller, each on its own groups:
+
+```ts
+// users of the web app: session cookie
+export const UserGate = HttpPolicy.makeGate(Access, {
+  error: Unauthorized,
+  authenticate: fromSessionCookie,
+});
+
+// partners: API key
+export const PartnerGate = HttpPolicy.makeGate(Access, {
+  error: Unauthorized,
+  authenticate: fromApiKey,
+});
+
+HttpApi.make('api')
+  .add(OrdersGroup.middleware(UserGate.Middleware))
+  .add(PartnerOrdersGroup.middleware(PartnerGate.Middleware));
 ```
 
-The route policy sees the actor, not the data the handler loads: ownership checks stay in the use
-case, with `Access.withPolicy` and [`Policy.Required`](guarded.md).
-
-## Keep every endpoint covered: a test
+## Keep every endpoint covered
 
 ```ts
 it('every endpoint declares a policy or is public', () => {
   const { missing, ungated, public: open } = Gate.coverage(Api);
-  expect(missing).toEqual([]); // an endpoint with neither Requires nor Public
-  expect(ungated).toEqual([]); // Requires, but not under the gate: its policy would never run
+  expect(missing).toEqual([]); // neither Requires nor Public
+  expect(ungated).toEqual([]); // Requires, but not under this gate: the policy would never run
   expect([...open.keys()]).toEqual(['health.health']); // the reviewed public ones
 });
 ```
 
-## Raw `HttpRouter` routes, MCP tools, jobs
+This test fails the day someone adds an endpoint without a policy.
 
-No gate: provide the actor and let the use case carry its policy.
+## Errors on the wire
 
-```ts
-HttpRouter.add(
-  'GET',
-  '/orders/:id',
-  Effect.gen(function* () {
-    const { id } = yield* HttpRouter.schemaPathParams(Schema.Struct({ id: Schema.String }));
-    const actor = yield* currentUser;
-    const order = yield* getOrder(id).pipe(Access.provide(actor)); // withPolicy is inside getOrder
-    return HttpServerResponse.jsonUnsafe(order);
-  }).pipe(
-    Effect.catchTags({
-      OrderNotFound: () => Effect.succeed(HttpServerResponse.empty({ status: 404 })),
-      Forbidden: () => Effect.succeed(HttpServerResponse.empty({ status: 403 })),
-    }),
-  ),
-);
-```
+| Status | When                                                                           |
+| ------ | ------------------------------------------------------------------------------ |
+| 401    | `authenticate` failed with your error (its `httpApiStatus`)                    |
+| 403    | the endpoint's policy denied (`Forbidden`), or a handler's `withPolicy` denied |
+| 404…   | a handler's `denyAs(() => new NotFound(…))`                                    |
+| 500    | a gated endpoint declares no `Requires` (`PolicyNotDeclared`), or a defect     |
 
-`Policy.Required` still makes a route that reads guarded data without a policy a type error.
+Raw `HttpRouter` routes don't use the gate: see [Other transports](transports.md).
 
-Terms: [glossary](../../packages/policy/GLOSSARY.md).
+---
+
+Next: [Authentication](authentication.md) · See also: [Guarding your data](guarded.md), [Testing](testing.md)

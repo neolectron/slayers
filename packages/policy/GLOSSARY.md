@@ -3,6 +3,8 @@
 The vocabulary of authorization in an Effect application: who acts, what decides whether they
 may, and what must not run without that decision.
 
+Used across the [documentation](../../docs/policy/README.md).
+
 ## Who acts
 
 **Actor**:
