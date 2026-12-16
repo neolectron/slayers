@@ -2,7 +2,7 @@
 
 # Getting started
 
-From zero to a use case that can't read orders without a policy. This example runs as a test:
+From zero to code that can't read orders without a policy. This example runs as a test:
 [`Readme.test.ts`](../../packages/policy/src/Readme.test.ts).
 
 ```sh
@@ -29,23 +29,45 @@ export const Access = Policy.make({
 });
 ```
 
-More on modeling actors (agents, tenants…): [Actors](actors.md).
+By default, every role check runs `roles` again. To load them once per request, provide the
+in-memory cache around the request:
+
+```ts
+program.pipe(Effect.provideServiceEffect(Access.RolesCache, Access.rolesInMemory));
+
+// or use your own caching like redis
+const RedisRolesCache = Layer.effect(
+  Access.RolesCache,
+  Effect.sync(() => {
+    const redis = new IORedis({ … });
+    return {
+      lookup: (actor, load) => … // read `roles:${actor.userId}`, else run `load` and store it
+    };
+  }),
+);
+```
+
+More: [Actors](actors.md) (agents, tenants…), [Roles](roles.md) (the full Redis adapter).
 
 ## 2. Policies
 
-A policy is a name and an `Effect<boolean>`. Group them per domain.
+A policy is a name and an `Effect<boolean>`: `true` allows, `false` denies. Group them per domain.
 
 ```ts
 // order.policy.ts
 export const OrderPolicy = {
+  // admins read every order
   read: Access.policy('order:read', Access.currentActor.hasRole('admin')),
+
+  // a user reads the orders they own
   readOwn: (orderId: string) =>
     Access.policy(
       'order:read-own',
       Effect.gen(function* () {
         const actor = yield* Access.currentActor;
-        if (actor.actorType === 'system') return false;
-        return (yield* OrderRepo.use((orders) => orders.ownerOf(orderId))) === actor.userId;
+        if (actor.actorType === 'system') return false; // the system owns no order
+        const owner = yield* OrderRepo.use((orders) => orders.ownerOf(orderId));
+        return owner === actor.userId;
       }),
     ),
 };
@@ -53,16 +75,19 @@ export const OrderPolicy = {
 
 Every kind of check: [Writing policies](policies.md).
 
-## 3. Data that requires a policy
+## 3. Data that requires a policy (optional)
 
-Add `Policy.Required` to the methods that must only run under a policy. Only the type changes.
+This step is optional: policies work without it. It makes forgetting a policy a **type error**.
+
+Add `Policy.Required` to the type of the methods that must only run under a policy. Methods without
+it stay free to call, and the implementation doesn't change.
 
 ```ts
 // order.repo.ts
 class OrderRepo extends Context.Service<
   OrderRepo,
   {
-    readonly ownerOf: (orderId: string) => Effect.Effect<string | undefined>;
+    readonly ownerOf: (orderId: string) => Effect.Effect<string | undefined>; // free to call
     readonly find: (orderId: string) => Effect.Effect<Order | undefined, SqlError, Policy.Required>;
   }
 >()('my-app/OrderRepo') {
@@ -76,33 +101,61 @@ class OrderRepo extends Context.Service<
 }
 ```
 
+```ts
+orders.find(id); // ❌ type error: Policy.Required is missing
+orders.ownerOf(id); // ✅ not flagged
+```
+
 More: [Guarding your data](guarded.md).
 
-## 4. Use cases
+## 4. Apply the policy
 
-`Access.withPolicy(policy)` runs the policy, then the query. A denial fails with `Forbidden`.
+`Access.withPolicy(policy)` runs the policy, then the effect it wraps. A denial fails with
+`Forbidden` and the query never runs.
 
 ```ts
-// orders.usecases.ts
+// orders.ts
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 export const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
   const orders = yield* OrderRepo;
   return yield* orders.find(orderId).pipe(
+    // admins, else the owner
     Access.withPolicy(Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId))),
-    Access.denyAs(() => new OrderNotFound({ orderId })), // a foreign order looks missing
+    // someone else's order looks missing (404), so ids don't leak
+    Access.denyAs(() => new OrderNotFound({ orderId })),
   );
 });
 ```
 
-## 5. Run it as an actor
+What doesn't compile once `find` requires a policy:
 
 ```ts
-// anywhere: an HTTP handler, an MCP tool, a job
-const order = getOrder('order-1').pipe(Access.provide(actor));
+Effect.gen(function* () {
+  yield* OrderPolicy.read; // run before, not around
+  return yield* orders.find(id); // ❌ type error: Policy.Required is missing
+});
+
+orders.find(id).pipe(Access.withPolicy(Effect.ignore(OrderPolicy.read))); // ❌ not a Policy: a swallowed denial unlocks nothing
+orders.find(id).pipe(Access.withPolicy(Effect.void)); // ❌ not a Policy
 ```
 
-For `HttpApi`, the [HTTP gate](http.md) authenticates and provides the actor for you.
+## 5. Run it as an actor
+
+Not optional: a policy reads the current actor, so code that runs one requires it in its type, and
+running it without an actor is a type error.
+
+```ts
+getOrder('order-1'); // Effect<Order | undefined, …, CurrentActor | OrderRepo | …>: needs an actor
+
+// anywhere: an HTTP handler, an MCP tool, a job
+getOrder('order-1').pipe(Access.provide(actor)); // ✅
+
+Effect.runPromise(getOrder('order-1').pipe(Effect.provide(OrderRepo.layer))); // ❌ type error: no actor
+```
+
+With `HttpApi`, you don't write this: the [HTTP gate](http.md) authenticates the request and provides
+the actor for you. Elsewhere (raw routes, MCP tools, jobs): [Other transports](transports.md).
 
 ---
 
