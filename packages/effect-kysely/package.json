@@ -1,6 +1,6 @@
 {
   "name": "@slayers/effect-kysely",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run Kysely queries as Effects: typed SqlError reasons, interruption, transactions, savepoints, after-commit hooks and streams.",
   "keywords": [
     "database",

@@ -1,6 +1,6 @@
 {
   "name": "@slayers/effect-debug",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Debug layers for Effect: a pretty span-tree logger, an HTTP error logger, a live telemetry dashboard and an MCP server for agents on a port of their own, a layer map, and a CLI that maps your services from their types.",
   "keywords": [
     "debug",
