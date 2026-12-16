@@ -15,6 +15,7 @@ catalog:
   '@types/node': ^26.6.11
   '@electric-sql/pglite': ^0.5.16
   kysely: 0.29.4
+  mitata: 1.0.34
   vitest: 5.0.5
   oxlint: 1.94.0
   oxfmt: ^0.61.0
