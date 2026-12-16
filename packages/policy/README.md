@@ -7,9 +7,10 @@ reaching your data without one is a type error. Its only (peer) dependency is `e
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (`policy`, `any`, `not`, `denyAs`,
   `withPolicy`, `currentActor`…), plus `Required`, `Policy` and `Forbidden`.
+- `@slayers/policy/http`: the optional `HttpApi` gate (`makeGate`, `Requires`, `Public`).
 
 Guides, with short examples: [writing policies](../../docs/policy/policies.md),
-[guarding your data](../../docs/policy/guarded.md).
+[guarding your data](../../docs/policy/guarded.md), [HTTP](../../docs/policy/http.md).
 
 ## 1. Define your actors
 
@@ -175,7 +176,27 @@ const listOrders = Effect.fn('Orders.list')(function* () {
 
 These examples run as a test: [`Readme.test.ts`](src/Readme.test.ts).
 
-## 4. Testing with a fake actor
+## 4. HttpApi: the gate (optional)
+
+One middleware authenticates each request and runs the policy its endpoint declares, before the
+handler:
+
+```ts
+import * as HttpPolicy from '@slayers/policy/http';
+
+const Gate = HttpPolicy.makeGate(Access, { authenticate, error: Unauthorized });
+
+const OrdersGroup = HttpApiGroup.make('orders')
+  .add(HttpApiEndpoint.get('get', '/orders/:id', { success: Order }))
+  .annotateEndpoints(HttpPolicy.Requires, OrderPolicy.signedIn)
+  .middleware(Gate.Middleware);
+
+expect(Gate.coverage(Api).missing).toEqual([]); // in a test: every endpoint declares a policy
+```
+
+401 when authentication fails, 403 when the policy denies. See [HTTP](../../docs/policy/http.md).
+
+## 5. Testing with a fake actor
 
 Provide any actor with `Access.provide`, and a fake repository when the policy reads one.
 

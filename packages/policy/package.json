@@ -31,13 +31,18 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/Policy.ts"
+    ".": "./src/Policy.ts",
+    "./http": "./src/HttpPolicy.ts"
   },
   "publishConfig": {
     "exports": {
       ".": {
         "types": "./dist/Policy.d.ts",
         "default": "./dist/Policy.js"
+      },
+      "./http": {
+        "types": "./dist/HttpPolicy.d.ts",
+        "default": "./dist/HttpPolicy.js"
       }
     },
     "access": "public",
