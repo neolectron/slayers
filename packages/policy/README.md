@@ -6,11 +6,12 @@ service, named and traced policies, combinators, and a way to make any method re
 reaching your data without one is a type error. Its only (peer) dependency is `effect`.
 
 - `@slayers/policy`: `make`, which gives your app its `Access` (`policy`, `any`, `not`, `denyAs`,
-  `withPolicy`, `currentActor`…), plus `Required`, `Policy` and `Forbidden`.
+  `withPolicy`, `currentActor`, `RolesCache`…), plus `Required`, `Policy` and `Forbidden`.
 - `@slayers/policy/http`: the optional `HttpApi` gate (`makeGate`, `Requires`, `Public`).
 
 Guides, with short examples: [writing policies](../../docs/policy/policies.md),
-[guarding your data](../../docs/policy/guarded.md), [HTTP](../../docs/policy/http.md).
+[guarding your data](../../docs/policy/guarded.md), [HTTP](../../docs/policy/http.md),
+[roles](../../docs/policy/roles.md).
 
 ## 1. Define your actors
 
@@ -43,7 +44,9 @@ export const Access = Policy.make({
 
 On the current actor, `yield* Access.currentActor.hasRole('admin')` is then typed with your roles
 (`hasRole('owner')` is a type error here) and needs what `roles` needs. Without `roles`, `hasRole`
-takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too.
+takes no role. When the roles are on the actor, `roles: (staff) => staff.roles` works too. Each
+check loads them, unless you provide an `Access.RolesCache` adapter where it should apply: yours,
+or `Access.rolesInMemory` ([roles](../../docs/policy/roles.md)).
 
 `Access` is typed from the schema, with no type argument or declaration merging:
 
@@ -194,7 +197,8 @@ const OrdersGroup = HttpApiGroup.make('orders')
 expect(Gate.coverage(Api).missing).toEqual([]); // in a test: every endpoint declares a policy
 ```
 
-401 when authentication fails, 403 when the policy denies. See [HTTP](../../docs/policy/http.md).
+401 when authentication fails, 403 when the policy denies. See [HTTP](../../docs/policy/http.md),
+[roles](../../docs/policy/roles.md).
 
 ## 5. Testing with a fake actor
 
