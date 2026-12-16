@@ -1,4 +1,4 @@
-import { assert, describe, it } from '@effect/vitest';
+import { assert, describe, expectTypeOf, it } from '@effect/vitest';
 import { Context, Data, Effect, Exit, Layer, Schema, Tracer } from 'effect';
 import * as Policy from './Policy.ts';
 
@@ -7,6 +7,7 @@ const Robot = Schema.TaggedStruct('Robot', { name: Schema.String });
 const Actor = Schema.Union([User, Robot]);
 
 const Access = Policy.make({ actor: Actor, key: '@slayers/policy/test/Access' });
+type AsActor = typeof Access.CurrentActor.Identifier;
 
 const alice = User.make({ id: 'alice', admin: false });
 const admin = User.make({ id: 'root', admin: true });
@@ -14,10 +15,15 @@ const robot = Robot.make({ name: 'cron' });
 
 class Documents extends Context.Service<
   Documents,
-  { readonly ownerOf: (documentId: string) => Effect.Effect<string> }
+  {
+    readonly ownerOf: (documentId: string) => Effect.Effect<string>;
+    /** Guarded: only runs under a policy. The implementation doesn't need `Required`. */
+    readonly read: (documentId: string) => Effect.Effect<string, never, Policy.Required>;
+  }
 >()('@slayers/policy/test/Documents') {
   static readonly layerTest = Layer.succeed(Documents)({
     ownerOf: (documentId) => Effect.succeed(documentId === 'doc-of-alice' ? 'alice' : 'bob'),
+    read: (documentId) => Effect.succeed(`content of ${documentId}`),
   });
 }
 
@@ -26,23 +32,32 @@ class DocumentNotFound extends Data.TaggedError('DocumentNotFound')<{
 }> {}
 
 const DocumentPolicy = {
-  manage: Access.policy('document:manage', (actor) => actor._tag === 'User'),
+  manage: Access.policy(
+    'document:manage',
+    Effect.map(Access.currentActor, (actor) => actor._tag === 'User'),
+  ),
   edit: (documentId: string) =>
-    Access.policyEffect('document:edit', (actor) =>
-      Effect.map(
-        Documents.use((documents) => documents.ownerOf(documentId)),
-        (owner) => actor._tag === 'User' && actor.id === owner,
-      ),
+    Access.policy(
+      'document:edit',
+      Effect.gen(function* () {
+        const actor = yield* Access.currentActor;
+        const owner = yield* Documents.use((documents) => documents.ownerOf(documentId));
+        return actor._tag === 'User' && actor.id === owner;
+      }),
     ),
-  administer: Access.policy('document:administer', (actor) => actor._tag === 'User' && actor.admin),
+  administer: Access.policy(
+    'document:administer',
+    Effect.map(Access.currentActor, (actor) => actor._tag === 'User' && actor.admin),
+  ),
 };
 
-const editDocument = Effect.fn('editDocument')(function* (documentId: string) {
-  yield* DocumentPolicy.edit(documentId).pipe(
+const readDocument = Effect.fn('readDocument')(function* (documentId: string) {
+  const documents = yield* Documents;
+  return yield* documents.read(documentId).pipe(
+    Access.withPolicy(Access.any(DocumentPolicy.administer, DocumentPolicy.edit(documentId))),
     Access.denyAs(() => new DocumentNotFound({ documentId })),
   );
-  return `edited ${documentId}`;
-}, Access.withPolicy(DocumentPolicy.manage));
+});
 
 describe('Policy', () => {
   it.effect('allows what a policy allows and forbids the rest', () =>
@@ -54,83 +69,49 @@ describe('Policy', () => {
     }),
   );
 
-  it.effect(
-    'denies a resource owned by another actor, as not found when the use case says so',
-    () =>
-      Effect.gen(function* () {
-        const editResult = yield* editDocument('doc-of-alice').pipe(Access.provide(alice));
-        assert.strictEqual(editResult, 'edited doc-of-alice');
-        const ownerDenied = yield* DocumentPolicy.edit('doc-of-bob').pipe(
-          Access.provide(alice),
-          Effect.flip,
-        );
-        assert.instanceOf(ownerDenied, Policy.Forbidden);
-        const hidden = yield* editDocument('doc-of-bob').pipe(Access.provide(alice), Effect.flip);
-        assert.instanceOf(hidden, DocumentNotFound);
-        const roleDenied = yield* editDocument('doc-of-alice').pipe(
-          Access.provide(robot),
-          Effect.flip,
-        );
-        assert.instanceOf(roleDenied, Policy.Forbidden);
-      }).pipe(Effect.provide(Documents.layerTest)),
+  it.effect('withPolicy runs a guarded method once its policy allowed, and only then', () =>
+    Effect.gen(function* () {
+      const read = (actor: typeof Actor.Type, documentId: string) =>
+        readDocument(documentId).pipe(Access.provide(actor));
+      assert.strictEqual(yield* read(alice, 'doc-of-alice'), 'content of doc-of-alice');
+      assert.strictEqual(yield* read(admin, 'doc-of-bob'), 'content of doc-of-bob');
+      assert.instanceOf(yield* Effect.flip(read(alice, 'doc-of-bob')), DocumentNotFound);
+      assert.instanceOf(yield* Effect.flip(read(robot, 'doc-of-alice')), DocumentNotFound);
+
+      let ran = false;
+      const denied = yield* Effect.sync(() => {
+        ran = true;
+      }).pipe(Access.withPolicy(DocumentPolicy.administer), Access.provide(alice), Effect.flip);
+      assert.instanceOf(denied, Policy.Forbidden);
+      assert.isFalse(ran, 'a denial stops before the guarded effect runs');
+    }).pipe(Effect.provide(Documents.layerTest)),
   );
 
-  it.effect('falls back to the second alternative only when the first is forbidden', () =>
+  it.effect('any: a policy from two policies, or the first effect not forbidden', () =>
     Effect.gen(function* () {
+      const either = Access.any(DocumentPolicy.administer, DocumentPolicy.manage);
+      assert.isTrue(Exit.isSuccess(yield* either.pipe(Access.provide(alice), Effect.exit)));
+      assert.instanceOf(yield* either.pipe(Access.provide(robot), Effect.flip), Policy.Forbidden);
+
       const scope = Access.any(
-        DocumentPolicy.administer.pipe(Effect.as('all' as const)),
-        DocumentPolicy.manage.pipe(Effect.as('own' as const)),
+        Effect.as(DocumentPolicy.administer, 'all' as const),
+        Effect.as(DocumentPolicy.manage, 'own' as const),
       );
-      const adminScope = yield* scope.pipe(Access.provide(admin));
-      assert.strictEqual(adminScope, 'all');
-      const aliceScope = yield* scope.pipe(Access.provide(alice));
-      assert.strictEqual(aliceScope, 'own');
+      assert.strictEqual(yield* scope.pipe(Access.provide(admin)), 'all');
+      assert.strictEqual(yield* scope.pipe(Access.provide(alice)), 'own');
       const failure = yield* Access.any(
         Effect.fail(new DocumentNotFound({ documentId: 'x' })),
         DocumentPolicy.manage,
       ).pipe(Access.provide(alice), Effect.flip);
-      assert.instanceOf(failure, DocumentNotFound);
+      assert.instanceOf(failure, DocumentNotFound, 'other failures stop there');
     }),
   );
 
   it.effect('inverts a policy with not', () =>
     Effect.gen(function* () {
       const notAdmin = Access.not(DocumentPolicy.administer);
-      const aliceCheck = yield* notAdmin.pipe(Access.provide(alice), Effect.exit);
-      assert.isTrue(Exit.isSuccess(aliceCheck));
-      const adminError = yield* notAdmin.pipe(Access.provide(admin), Effect.flip);
-      assert.instanceOf(adminError, Policy.Forbidden);
-    }),
-  );
-
-  it.effect('records the evaluated policies and fails a success that evaluated none', () =>
-    Effect.gen(function* () {
-      const audited = yield* Policy.audit(
-        Effect.tap(Policy.audit(DocumentPolicy.manage), () => DocumentPolicy.manage),
-      ).pipe(Access.provide(alice));
-      assert.deepStrictEqual(audited.policies, ['document:manage', 'document:manage']);
-      assert.deepStrictEqual(audited.value.policies, ['document:manage']);
-
-      const unchecked = yield* Effect.succeed('data').pipe(
-        Policy.enforce('documents.list'),
-        Effect.exit,
-      );
-      assert.isTrue(Exit.hasDies(unchecked));
-      assert.include(String(unchecked), 'documents.list completed without evaluating any policy');
-
-      const listed = yield* Effect.succeed('data').pipe(
-        Access.withPolicy(DocumentPolicy.manage),
-        Policy.enforce('documents.list'),
-        Access.provide(alice),
-      );
-      assert.strictEqual(listed, 'data');
-      const denied = yield* Effect.succeed('data').pipe(
-        Access.withPolicy(DocumentPolicy.manage),
-        Policy.enforce('documents.list'),
-        Access.provide(robot),
-        Effect.flip,
-      );
-      assert.instanceOf(denied, Policy.Forbidden);
+      assert.isTrue(Exit.isSuccess(yield* notAdmin.pipe(Access.provide(alice), Effect.exit)));
+      assert.instanceOf(yield* notAdmin.pipe(Access.provide(admin), Effect.flip), Policy.Forbidden);
     }),
   );
 
@@ -144,10 +125,8 @@ describe('Policy', () => {
           return span;
         },
       });
-      const run = <A, E>(
-        effect: Effect.Effect<A, E, Context.Service.Identifier<typeof Access.CurrentActor>>,
-        actor: typeof Actor.Type,
-      ) => effect.pipe(Access.provide(actor), Effect.exit, Effect.withTracer(tracer));
+      const run = <A, E>(effect: Effect.Effect<A, E, AsActor>, actor: typeof Actor.Type) =>
+        effect.pipe(Access.provide(actor), Effect.exit, Effect.withTracer(tracer));
 
       yield* run(DocumentPolicy.manage, alice);
       yield* run(DocumentPolicy.manage, robot);
@@ -174,4 +153,41 @@ describe('Policy', () => {
       );
     }),
   );
+});
+
+/** What an effect still requires: it runs only once that is `never`. */
+type Needs<T> = T extends Effect.Effect<infer _A, infer _E, infer R> ? R : never;
+
+describe('compile-time guarantees', () => {
+  const read = Documents.use((documents) => documents.read('doc'));
+
+  it('a guarded method requires Required, which only withPolicy provides', () => {
+    expectTypeOf<Needs<typeof read>>().toEqualTypeOf<Documents | Policy.Required>();
+    const before = Effect.andThen(DocumentPolicy.manage, read);
+    expectTypeOf<Policy.Required>().toExtend<Needs<typeof before>>();
+    const guarded = read.pipe(Access.withPolicy(DocumentPolicy.manage));
+    expectTypeOf<Needs<typeof guarded>>().toEqualTypeOf<Documents | AsActor>();
+    const inFn = Effect.fn('getDocument')(function* () {
+      return yield* read;
+    }, Access.withPolicy(DocumentPolicy.manage));
+    expectTypeOf<Needs<ReturnType<typeof inFn>>>().toEqualTypeOf<Documents | AsActor>();
+  });
+
+  it('a swallowed or mapped denial is no longer a Policy, so it unlocks nothing (#2)', () => {
+    expectTypeOf(DocumentPolicy.manage).toExtend<Policy.Policy<unknown, unknown>>();
+    expectTypeOf(Access.any(DocumentPolicy.manage, DocumentPolicy.administer)).toExtend<
+      Policy.Policy<unknown, unknown>
+    >();
+    expectTypeOf(Access.not(DocumentPolicy.manage)).toExtend<Policy.Policy<unknown, unknown>>();
+    expectTypeOf(Effect.ignore(DocumentPolicy.manage)).not.toExtend<
+      Policy.Policy<unknown, unknown>
+    >();
+    expectTypeOf(Effect.orElseSucceed(DocumentPolicy.manage, () => undefined)).not.toExtend<
+      Policy.Policy<unknown, unknown>
+    >();
+    expectTypeOf(Effect.as(DocumentPolicy.manage, undefined)).not.toExtend<
+      Policy.Policy<unknown, unknown>
+    >();
+    expectTypeOf(Access.withPolicy).parameter(0).not.toEqualTypeOf<Effect.Effect<void>>();
+  });
 });

@@ -1,4 +1,4 @@
-import { Cause, Context, Data, Effect, Exit, Option, Schema } from 'effect';
+import { Cause, Context, Effect, Exit, Option, Schema } from 'effect';
 
 /** An actor is not allowed to do what it asked. Carries no detail about why. */
 export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: unique symbol }>()(
@@ -7,22 +7,35 @@ export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: u
   { httpApiStatus: 403 },
 ) {}
 
+declare const PolicyTypeId: unique symbol;
+
 /**
- * A unit of work run under `enforce` (a request, a tool call) succeeded without evaluating any
- * policy. Raised as a defect: its result was produced without an authorization decision.
+ * A named rule that allows the current actor something, or denies it with `Forbidden`. It is an
+ * `Effect<void>` you can run anywhere, branded so that only `Access.policy`, `Access.any` and
+ * `Access.not` build one: `Effect.ignore(policy)` or `Effect.orElseSucceed(policy, …)` is a plain
+ * effect again, so it can't unlock what `withPolicy` guards.
  */
-export class PolicyNotEvaluated extends Data.TaggedError('PolicyNotEvaluated')<{
-  readonly operation: string;
-}> {
-  override get message() {
-    return `${this.operation} completed without evaluating any policy: apply a policy to the use case it runs, or declare the operation public where its transport is defined.`;
-  }
+export interface Policy<E = Forbidden, R = never> extends Effect.Effect<void, E, R> {
+  readonly [PolicyTypeId]: typeof PolicyTypeId;
 }
 
-/** The names of the policies evaluated under each open `audit`, outermost first. */
-const Ledgers = Context.Reference<ReadonlyArray<Array<string>>>('@slayers/policy/Ledgers', {
-  defaultValue: () => [],
-});
+const asPolicy = <E, R>(self: Effect.Effect<void, E, R>) => self as Policy<E, R>;
+
+const RequiredTypeId: unique symbol = Symbol('@slayers/policy/Required');
+
+/**
+ * Put it in the requirements of a method that must only run under a policy, such as a repository
+ * query: `find: (id) => Effect<Order, SqlError, Policy.Required>`. Only `Access.withPolicy` provides
+ * it, once its policy allowed, so calling the method without one is a type error. The
+ * implementation doesn't need it: a query that requires less than its interface declares is
+ * accepted. A method without it is free to call.
+ */
+export class Required extends Context.Service<
+  Required,
+  { readonly [RequiredTypeId]: typeof RequiredTypeId }
+>()('@slayers/policy/Required') {}
+
+const required = Required.of({ [RequiredTypeId]: RequiredTypeId });
 
 /** Set while a policy runs where a denial is an expected outcome: an alternative of `any`, or inside `not`. */
 const DenialExpected = Context.Reference<boolean>('@slayers/policy/DenialExpected', {
@@ -34,12 +47,12 @@ const isForbidden = Schema.is(Forbidden);
 const forbidden = new Forbidden({ message: 'Forbidden' });
 
 /**
- * Runs `self` in its own span annotated with the decision it reached: `allow`, `deny` (Forbidden)
- * or `error`. Where a denial is expected, a denied span still ends successfully so traces only
- * show real failures.
+ * Runs `self` in a `Policy.<name>` span annotated with the decision it reached: `allow`, `deny`
+ * (Forbidden) or `error`. Where a denial is expected, a denied span still ends successfully so
+ * traces only show real failures.
  */
 const traced =
-  (span: string, policy: string) =>
+  (name: string) =>
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
     Effect.flatMap(DenialExpected, (denialExpected) => {
       const decided = self.pipe(
@@ -52,8 +65,8 @@ const traced =
         ),
       );
       const inSpan = Effect.withSpan(
-        span,
-        { attributes: { 'policy.name': policy } },
+        `Policy.${name}`,
+        { attributes: { 'policy.name': name } },
         { captureStackTrace: false },
       );
       if (!denialExpected) return inSpan(decided);
@@ -65,87 +78,55 @@ const traced =
       );
     });
 
-const expectingDenial = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  Effect.provideService(policy, DenialExpected, true);
+const expectingDenial = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.provideService(self, DenialExpected, true);
 
-/**
- * Names `self` as the policy `name`. It runs in a `Policy.<name>` span annotated with its decision
- * and counts as an evaluated policy for every open `audit`.
- */
-const named = <A, E, R>(name: string, self: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(Ledgers, (ledgers) => {
-    for (const ledger of ledgers) ledger.push(name);
-    return self.pipe(traced(`Policy.${name}`, name));
-  });
+/** `Access.any`: a policy from two policies, or the first of two effects that is not forbidden. */
+export interface Any {
+  <E1, R1, E2, R2>(first: Policy<E1, R1>, second: Policy<E2, R2>): Policy<E1 | E2, R1 | R2>;
+  <A1, E1, R1, A2, E2, R2>(
+    first: Effect.Effect<A1, E1, R1>,
+    second: Effect.Effect<A2, E2, R2>,
+  ): Effect.Effect<A1 | A2, E1 | E2, R1 | R2>;
+}
 
-/** Succeeds with `first`, or with `second` when `first` is forbidden. Other failures stop there. */
-const any = <A1, E1, R1, A2, E2, R2>(
+const any: Any = <A1, E1, R1, A2, E2, R2>(
   first: Effect.Effect<A1, E1, R1>,
   second: Effect.Effect<A2, E2, R2>,
 ) =>
   expectingDenial(first).pipe(
     Effect.catchIf(isForbidden, () => expectingDenial(second)),
-    traced('Policy.any', 'any'),
-  );
+    traced('any'),
+  ) as never;
 
 /** Allows exactly what `policy` forbids, and forbids what it allows. */
-const not = <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  expectingDenial(policy).pipe(
-    Effect.matchEffect({
-      onFailure: (error) => (isForbidden(error) ? Effect.void : Effect.fail(error)),
-      onSuccess: () => Effect.fail(forbidden),
-    }),
-    traced('Policy.not', 'not'),
+const not = <E, R>(policy: Policy<E, R>): Policy<E | Forbidden, R> =>
+  asPolicy(
+    expectingDenial(policy).pipe(
+      Effect.matchEffect({
+        onFailure: (error) => (isForbidden(error) ? Effect.void : Effect.fail(error)),
+        onSuccess: () => Effect.fail(forbidden),
+      }),
+      traced('not'),
+    ),
   );
 
 /** Replaces a denial of `self` with `onDenied`, such as a not-found error that does not reveal the resource exists. */
 const denyAs =
   <E2>(onDenied: () => E2) =>
-  <A, E, R>(self: Effect.Effect<A, E, R>) =>
-    Effect.catchIf(self, isForbidden, () => Effect.fail(onDenied()));
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, Exclude<E, Forbidden> | E2, R> =>
+    Effect.catchIf(self, isForbidden, () => Effect.fail(onDenied())) as never;
 
-/** Runs `policy` before `self`; pipeable onto a use case or an `Effect.fn`. */
+/**
+ * Runs `policy`, then `self` with the `Required` that guarded methods need. A denial fails with
+ * `Forbidden` before `self` runs. Pipeable onto an effect, or the last argument of an `Effect.fn`.
+ */
 const withPolicy =
-  <A, E, R>(policy: Effect.Effect<A, E, R>) =>
-  <A2, E2, R2>(self: Effect.Effect<A2, E2, R2>) =>
-    Effect.andThen(policy, self);
-
-/** Runs `self` and returns its result with the names of the policies it evaluated. */
-export const audit = <A, E, R>(self: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(Ledgers, (ledgers) => {
-    const ledger: Array<string> = [];
-    return self.pipe(
-      Effect.provideService(Ledgers, [...ledgers, ledger]),
-      Effect.map((value) => ({ value, policies: ledger })),
-    );
-  });
-
-/**
- * Runs `self` as `operation` and turns a success without any evaluated policy into a
- * `PolicyNotEvaluated` defect. Transports wrap each request or tool call with it.
- */
-export const enforce =
-  (operation: string) =>
-  <A, E, R>(self: Effect.Effect<A, E, R>) =>
-    audit(self).pipe(
-      Effect.flatMap(({ value, policies }) =>
-        policies.length === 0
-          ? Effect.die(new PolicyNotEvaluated({ operation }))
-          : Effect.succeed(value),
-      ),
-    );
-
-/**
- * `Access.policy(name, allows)`: allows the current actor when `allows` holds. `allows` is a
- * predicate over the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
- */
-export interface PolicyConstructor<Actor, Current> {
-  (name: string, allows: (actor: Actor) => boolean): Effect.Effect<void, Forbidden, Current>;
-  <E, R>(
-    name: string,
-    allows: Effect.Effect<boolean, E, R>,
-  ): Effect.Effect<void, E | Forbidden, R | Current>;
-}
+  <E, R>(policy: Policy<E, R>) =>
+  <A, E2, R2>(
+    self: Effect.Effect<A, E2, R2>,
+  ): Effect.Effect<A, E | E2, R | Exclude<R2, Required>> =>
+    Effect.andThen(policy, Effect.provideService(self, Required, required));
 
 /** The identifier of an application's current-actor service, branded by its actor type. */
 export interface CurrentActor<Actor> {
@@ -155,7 +136,7 @@ declare const CurrentActorTypeId: unique symbol;
 
 /**
  * Creates the authorization toolkit of an application whose actors decode with `actor`: the
- * current actor service, ways to provide and narrow it, and named policies over it.
+ * current actor service, ways to provide it, and named policies over it.
  *
  * `roles` says where an actor's roles come from: read off the actor, or an effect that loads them
  * (from your database…). `Access.currentActor.hasRole` is then typed with them, and requires what
@@ -180,24 +161,18 @@ export const make = <
     `${options.key}/CurrentActor`,
   );
 
-  const rolesOf = (
-    actor: S['Type'],
-  ): Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements> => {
+  type Roles = Effect.Effect<ReadonlyArray<Role>, RolesError, RolesRequirements>;
+
+  const rolesOf = (actor: S['Type']): Roles => {
     const roles = options.roles?.(actor) ?? [];
     return Effect.isEffect(roles) ? roles : Effect.succeed(roles);
   };
 
-  // Typed by `PolicyConstructor`; inside, both forms are an effect of unknowns.
-  const policy = (
-    name: string,
-    allows: ((actor: S['Type']) => boolean) | Effect.Effect<boolean, unknown, unknown>,
-  ) =>
-    named(
-      name,
-      Effect.flatMap(
-        Effect.isEffect(allows) ? allows : Effect.map(CurrentActor, allows),
-        (allowed) => (allowed ? Effect.void : Effect.fail(forbidden)),
-      ),
+  const hasRole = (
+    ...roles: ReadonlyArray<Role>
+  ): Effect.Effect<boolean, RolesError, CurrentActor<S['Type']> | RolesRequirements> =>
+    Effect.flatMap(CurrentActor, (actor) =>
+      Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
     );
 
   return {
@@ -210,47 +185,40 @@ export const make = <
      */
     currentActor: Object.assign(
       Effect.map(CurrentActor, (actor) => actor),
-      {
-        hasRole: (
-          ...roles: ReadonlyArray<Role>
-        ): Effect.Effect<boolean, RolesError, CurrentActor<S['Type']> | RolesRequirements> =>
-          Effect.flatMap(CurrentActor, (actor) =>
-            Effect.map(rolesOf(actor), (held) => held.some((role) => roles.includes(role))),
-          ),
-      },
+      { hasRole },
     ),
     /** Runs `self` as `actor`. */
     provide:
       (actor: S['Type']) =>
-      <A, E, R>(self: Effect.Effect<A, E, R>) =>
+      <A, E, R>(
+        self: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, E, Exclude<R, CurrentActor<S['Type']>>> =>
         Effect.provideService(self, CurrentActor, actor),
     /**
-     * The policy `name`: allows the current actor when `allows` holds. `allows` is a predicate over
-     * the actor, or an `Effect<boolean>` such as `Access.currentActor.hasRole('admin')`.
+     * The policy `name`: allows when the effect `allows` succeeds with `true`, denies with
+     * `Forbidden` when it succeeds with `false`. Read the actor with `Access.currentActor`, its roles
+     * with `Access.currentActor.hasRole`, and anything else (an owner from your database) with your
+     * own services. It runs in a `Policy.<name>` span annotated with its decision.
      */
-    policy: policy as unknown as PolicyConstructor<S['Type'], CurrentActor<S['Type']>>,
-    /** The policy `name`: allows the current actor when the effect `allows` returns for it succeeds with true. */
-    policyEffect: <E, R>(
-      name: string,
-      allows: (actor: S['Type']) => Effect.Effect<boolean, E, R>,
-    ) =>
-      named(
-        name,
-        Effect.flatMap(CurrentActor, (actor) =>
-          Effect.flatMap(allows(actor), (allowed) =>
-            allowed ? Effect.void : Effect.fail(forbidden),
-          ),
+    policy: <E, R>(name: string, allows: Effect.Effect<boolean, E, R>): Policy<E | Forbidden, R> =>
+      asPolicy(
+        Effect.flatMap(allows, (allowed) => (allowed ? Effect.void : Effect.fail(forbidden))).pipe(
+          traced(name),
         ),
       ),
-    /** Names any effect as the policy `name`: its span, its decision, and it counts for `enforce`. */
-    named,
-    /** Succeeds with `first`, or with `second` when `first` is forbidden. Other failures stop there. */
+    /**
+     * Two policies: the first, or the second when the first denies. Two effects: the first, or the
+     * second when the first is forbidden. Other failures stop there.
+     */
     any,
     /** Allows exactly what `policy` forbids, and forbids what it allows. */
     not,
-    /** Replaces a denial with `onDenied`, such as a not-found error that hides that the resource exists. */
+    /** Pipeable: replaces a denial with `onDenied`, such as a not-found error that hides that the resource exists. */
     denyAs,
-    /** Runs `policy` before `self`; pipeable onto a use case or the last argument of an `Effect.fn`. */
+    /**
+     * Runs `policy`, then `self` with the `Required` that guarded methods need; pipeable onto an
+     * effect, or the last argument of an `Effect.fn`.
+     */
     withPolicy,
   };
 };

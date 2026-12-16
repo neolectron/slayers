@@ -179,14 +179,16 @@ import { Access } from './access.ts';
 import { OrderPolicy } from './order.policy.ts';
 
 export const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
-  // Any order with `order:read`, else one's own with `order:read-own`.
-  yield* Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  return yield* OrderService.find(orderId).pipe(
+    // Any order with `order:read`, else one's own with `order:read-own`.
+    Access.withPolicy(Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId))),
     // Someone else's order answers like a missing one, so order ids don't leak.
     Access.denyAs(() => new OrderNotFound({ orderId })),
   );
-  return yield* OrderService.find(orderId);
 });
 ```
+
+Want reading orders without a policy to be a type error? Add `Policy.Required` to the requirements of `OrderService.find`: only `Access.withPolicy` provides it. [More](docs/policy/guarded.md)
 
 **5. Provide your actor:** and get a type error if you forget. No more missed unprotected routes
 
@@ -200,7 +202,7 @@ Effect.gen(function* () {
 A policy's requirements (the current actor,`OrderService`…) show up in the type of the Effect that yields it, so a missing one is a type error. [More](packages/policy/README.md)
 
 Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
-`HttpPolicy.Enforce` turns a request that answered without evaluating any policy into a 500, and `HttpPolicy.coverage(Api)` lists the endpoints it does not guard, for a test. [More](packages/policy/README.md).
+[More](packages/policy/README.md).
 
 ## Tail-sampler
 

@@ -73,7 +73,10 @@ const ownerOf = (id: number) =>
 
 const OrderPolicy = {
   /** Signed in: a plain predicate over the actor. */
-  signedIn: Access.policy('order:list', (actor) => actor.actorType === 'user'),
+  signedIn: Access.policy(
+    'order:list',
+    Effect.map(Access.currentActor, (actor) => actor.actorType === 'user'),
+  ),
   /** One's own order: it reads the database, so it is an effect that requires `Database`. */
   read: (id: number) =>
     Access.policy(
