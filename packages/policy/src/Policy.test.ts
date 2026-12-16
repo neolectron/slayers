@@ -115,6 +115,117 @@ describe('Policy', () => {
     }),
   );
 
+  describe('roles loaded by an effect', () => {
+    const Staff = Schema.Struct({ id: Schema.String });
+    const loadsOf = new Map<string, number>();
+    const Staffed = Policy.make({
+      actor: Staff,
+      key: '@slayers/policy/test/Staffed',
+      roles: (staff) =>
+        Effect.sync(() => {
+          loadsOf.set(staff.id, (loadsOf.get(staff.id) ?? 0) + 1);
+          return staff.id === 'root' ? (['admin'] as const) : (['member'] as const);
+        }),
+    });
+    const checks = Effect.all([
+      Staffed.currentActor.hasRole('admin'),
+      Staffed.currentActor.hasRole('member'),
+      Staffed.any(
+        Staffed.policy('staff:admin', Staffed.currentActor.hasRole('admin')),
+        Staffed.policy('staff:member', Staffed.currentActor.hasRole('member')),
+      ),
+    ]);
+
+    const inMemory = Effect.provideServiceEffect(Staffed.RolesCache, Staffed.rolesInMemory);
+
+    it.effect('load on every check without a RolesCache adapter', () =>
+      Effect.gen(function* () {
+        loadsOf.clear();
+        yield* checks.pipe(Staffed.provide({ id: 'kim' }));
+        assert.strictEqual(loadsOf.get('kim'), 4);
+      }),
+    );
+
+    it.effect('load once per run with rolesInMemory, however many roles it checks', () =>
+      Effect.gen(function* () {
+        loadsOf.clear();
+        const program = checks.pipe(inMemory, Staffed.provide({ id: 'kim' }));
+        const [admin, member] = yield* program;
+        assert.isFalse(admin);
+        assert.isTrue(member);
+        assert.strictEqual(loadsOf.get('kim'), 1);
+        yield* program;
+        assert.strictEqual(loadsOf.get('kim'), 2, 'a new run loads them again');
+      }),
+    );
+
+    it.effect('an actor provided another way inside reads its own roles', () =>
+      Effect.gen(function* () {
+        loadsOf.clear();
+        const [admin] = yield* checks.pipe(
+          Effect.provideService(Staffed.CurrentActor, { id: 'root' }),
+          inMemory,
+          Staffed.provide({ id: 'kim' }),
+        );
+        assert.isTrue(admin, "root's roles, not kim's");
+        assert.strictEqual(loadsOf.get('root'), 1);
+        assert.strictEqual(loadsOf.get('kim'), undefined);
+      }),
+    );
+
+    it.effect('rolesInMemory keeps no failed load: the next check loads again', () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const Flaky = Policy.make({
+          actor: Staff,
+          key: '@slayers/policy/test/Flaky',
+          roles: () =>
+            Effect.suspend(() =>
+              ++attempts === 1
+                ? Effect.fail('database down' as const)
+                : Effect.succeed(['admin'] as const),
+            ),
+        });
+        const twice = Effect.gen(function* () {
+          const first = yield* Effect.flip(Flaky.currentActor.hasRole('admin'));
+          const second = yield* Flaky.currentActor.hasRole('admin');
+          const third = yield* Flaky.currentActor.hasRole('admin');
+          return [first, second, third];
+        });
+        const answers = yield* twice.pipe(
+          Effect.provideServiceEffect(Flaky.RolesCache, Flaky.rolesInMemory),
+          Flaky.provide({ id: 'kim' }),
+        );
+        assert.deepStrictEqual(answers, ['database down', true, true]);
+        assert.strictEqual(attempts, 2, 'reloaded once after the failure, then cached');
+      }),
+    );
+
+    it.effect('any adapter fits the port: one of your own, shared across runs', () =>
+      Effect.gen(function* () {
+        loadsOf.clear();
+        // Stands for Redis, an LRU with a TTL…: keyed by user id, it outlives each run.
+        const store = new Map<string, ReadonlyArray<'admin' | 'member'>>();
+        const shared: Policy.RolesCache<typeof Staff.Type, 'admin' | 'member'> = {
+          lookup: (staff, load) =>
+            Effect.suspend(() => {
+              const hit = store.get(staff.id);
+              return hit !== undefined
+                ? Effect.succeed(hit)
+                : Effect.tap(load, (roles) => Effect.sync(() => store.set(staff.id, roles)));
+            }),
+        };
+        const program = checks.pipe(
+          Staffed.provide({ id: 'kim' }),
+          Effect.provideService(Staffed.RolesCache, shared),
+        );
+        yield* program;
+        yield* program;
+        assert.strictEqual(loadsOf.get('kim'), 1, 'loaded once, then read from the store');
+      }),
+    );
+  });
+
   it.effect('traces each decision as allow, deny or error', () =>
     Effect.gen(function* () {
       const spans: Array<Tracer.Span> = [];
