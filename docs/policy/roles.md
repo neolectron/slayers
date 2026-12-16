@@ -1,46 +1,54 @@
+[Documentation](README.md) › Roles
+
 # Roles
 
-Two ports, both yours to implement:
+Two ports, both yours:
 
-| Port                | Answers                         | Default                     |
-| ------------------- | ------------------------------- | --------------------------- |
-| `make`'s `roles`    | how an actor's roles are loaded | none: an app without roles  |
-| `Access.RolesCache` | whether to load them again      | no cache: every check loads |
+| Port                | Decides                    | Default                     |
+| ------------------- | -------------------------- | --------------------------- |
+| `make({ roles })`   | how an actor's roles load  | none: an app without roles  |
+| `Access.RolesCache` | whether to load them again | no cache: every check loads |
+
+## Load them from anywhere
 
 ```ts
-const Access = Policy.make({ actor: Actor, key: 'app/Access', roles: (actor) => Roles.of(actor) });
+// roles on the actor
+Policy.make({ actor: Staff, key: 'app/Access', roles: (staff) => staff.roles });
+
+// roles from your database
+Policy.make({
+  actor: Actor,
+  key: 'app/Access',
+  roles: (actor) => RolesRepo.use((r) => r.of(actor)),
+});
+
+// roles from your identity provider
+Policy.make({
+  actor: Actor,
+  key: 'app/Access',
+  roles: (actor) => Auth0.use((a) => a.rolesOf(actor.userId)),
+});
 ```
 
-## The `RolesCache` port
+`hasRole` is typed with the roles these return, and requires what they require.
 
-`hasRole` reads roles through `Access.RolesCache`. An adapter gets the actor and the effect that
-loads its roles, and answers them however it likes:
+## Cache them: bring your own cache
 
-```ts
-interface RolesCache<Actor, Role> {
-  readonly lookup: <E, R>(
-    actor: Actor,
-    load: Effect<ReadonlyArray<Role>, E, R>,
-  ) => Effect<ReadonlyArray<Role>, E, R>;
-}
-```
-
-It can't add errors or requirements: build what it needs when you build it (in a layer), and fall
-back on `load` when its store fails.
-
-## Where it applies: where you provide it
-
-| You want               | Provide                                                                               |
-| ---------------------- | ------------------------------------------------------------------------------------- |
-| No cache               | nothing                                                                               |
-| Once per request       | `Effect.provideServiceEffect(Access.RolesCache, Access.rolesInMemory)` on the request |
-| Only some routes       | the same, on those handlers                                                           |
-| Shared across requests | your adapter in a layer: `Layer.succeed(Access.RolesCache, redisRoles)`               |
-
-`Access.rolesInMemory` is the one adapter shipped: an effect building a fresh in-memory map, keyed
-by actor, that lives as long as it is provided. Per request:
+Every `hasRole` runs `roles`. A request checking 3 roles queries 3 times, unless you provide a
+`RolesCache` adapter. Provide it where it should apply: a whole app, a request, some routes, one use
+case.
 
 ```ts
+// no cache (the default): every check loads the roles
+getOrder(id).pipe(Access.provide(actor));
+
+// in memory, once per request: the shipped adapter, fresh for each run
+getOrder(id).pipe(
+  Access.provide(actor),
+  Effect.provideServiceEffect(Access.RolesCache, Access.rolesInMemory),
+);
+
+// in memory, for every request behind your authentication middleware
 const AuthenticationLive = Layer.succeed(Authentication)((httpEffect) =>
   Effect.flatMap(currentUser, (actor) =>
     httpEffect.pipe(
@@ -49,33 +57,61 @@ const AuthenticationLive = Layer.succeed(Authentication)((httpEffect) =>
     ),
   ),
 );
-```
 
-Your own, shared by every request, with your store and your expiry:
+// connect your custom cache, e.g. Redis, shared by every request, with your TTL
+class Redis extends Context.Service<Redis, IORedis>()('app/Redis') {
+  static readonly layer = Layer.succeed(Redis)(new IORedis({ … }));
+}
 
-```ts
-const RedisRolesLive = Layer.effect(
+const RedisRolesCache = Layer.effect(
   Access.RolesCache,
   Effect.gen(function* () {
     const redis = yield* Redis;
     return {
       lookup: (actor, load) =>
-        redis.get(`roles:${actor.userId}`).pipe(
-          Effect.flatMap(
-            Option.match({
-              onSome: Effect.succeed,
-              onNone: () =>
-                Effect.tap(load, (roles) => redis.set(`roles:${actor.userId}`, roles, '5 minutes')),
-            }),
+        Effect.tryPromise(() => redis.get(`roles:${actor.userId}`)).pipe(
+          Effect.flatMap((hit) =>
+            hit !== null
+              ? Effect.succeed(JSON.parse(hit))
+              : Effect.tap(load, (roles) =>
+                  Effect.promise(() => redis.set(`roles:${actor.userId}`, JSON.stringify(roles), 'EX', 300)),
+                ),
           ),
-          Effect.catchTag('RedisError', () => load), // the store down: load them
+          Effect.catch(() => load), // Redis down: load them, don't fail
         ),
     };
   }),
-);
+).pipe(Layer.provide(Redis.layer));
+
+// a cache with a TTL in memory, from Effect's Cache: …
+// a per-tenant cache, invalidated on role changes: …  same port, your adapter
 ```
+
+An adapter is one function:
+
+```ts
+interface RolesCache<Actor, Role> {
+  readonly lookup: <E, R>(
+    actor: Actor,
+    load: Effect<ReadonlyArray<Role>, E, R>, // make's `roles` for this actor
+  ) => Effect<ReadonlyArray<Role>, E, R>;
+}
+```
+
+It can't add errors or requirements of its own: build what it needs in its layer, and fall back on
+`load` when its store fails.
+
+`Access.rolesInMemory` is meant for one request: it keys by actor (an actor provided differently
+inside reads its own roles), shares concurrent loads, retries a failed load, and never forgets a
+success, so don't share it across requests.
+
+Route policies of the [HTTP gate](http.md) run before the handler, with the services given to
+`Gate.layer`: they read the adapter provided there (a shared one, such as Redis), not one provided
+inside a handler.
 
 With a 1 ms query and 3 checks, `rolesInMemory` takes a request from 3.3 ms to 1.1 ms
 ([benchmarks](../benchmarks/policy.md)).
 
-Terms: [glossary](../../packages/policy/GLOSSARY.md).
+---
+
+Next: [HTTP gate](http.md) · See also: [Actors](actors.md), [Testing](testing.md)

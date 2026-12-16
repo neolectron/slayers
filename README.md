@@ -106,11 +106,17 @@ calling them outside one is a type error. PostgreSQL errors become `SqlError`s w
 
 ## Policy system
 
-**An Effectful policy system** that help you build robust permission checks.
+**An Effectful policy system** that helps you build robust permission checks.
 
-- You can enforce each routes to have a policy.
-- Dynamically fetch for owner of ressources to check their permissions.
-- Bring your own Actors to check who's acting on a ressource
+- **Bring your own actors**: users, agents acting for a user, the system, typed from a Schema.
+- **Policies are plain effects**: read roles, ownership, your database; combine with `any` / `not`.
+- **Policies enforced on database queries at the type level**: a repository method that requires a policy doesn't compile without one.
+- **HTTP middleware** that authenticates and runs each endpoint's policy before the handler, plus a coverage test.
+- **Custom gates**: Bearer tokens, API keys, session cookies, signed webhooks.
+- **Bring your own cache** for roles: none, in memory per request, Redis…
+- **Traced**: every decision is a span.
+
+Full documentation: [docs/policy](docs/policy/README.md) · [Getting started](docs/policy/getting-started.md) · [API reference](docs/policy/api.md)
 
 **1. Who can act.** Describe your actors with a Schema. Any field you add is yours, and policies read it, typed.
 
@@ -199,10 +205,9 @@ Effect.gen(function* () {
 });
 ```
 
-A policy's requirements (the current actor,`OrderService`…) show up in the type of the Effect that yields it, so a missing one is a type error. [More](packages/policy/README.md)
+A policy's requirements (the current actor, `OrderService`…) show up in the type of the Effect that yields it, so a missing one is a type error.
 
-Each policy runs in a `Policy.<name>` span (you can see them in the trees above).
-With `HttpApi`, an optional gate authenticates each request and runs the policy each endpoint declares, before the handler; a test lists the endpoints that declare none. [More](docs/policy/http.md).
+Each policy runs in a `Policy.<name>` span (you can see them in the trees above). With `HttpApi`, an optional [gate](docs/policy/http.md) authenticates each request ([your way](docs/policy/authentication.md)) and runs the policy each endpoint declares, before the handler. Roles can be cached [in memory or in Redis](docs/policy/roles.md). [All the docs](docs/policy/README.md).
 
 ## Tail-sampler
 

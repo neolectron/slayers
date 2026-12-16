@@ -1,32 +1,31 @@
+[Documentation](README.md) › Writing policies
+
 # Writing policies
 
 A policy has one shape: a name and an `Effect<boolean>`.
 
 ```ts
-Access.policy(name, allows); // allows: Effect<boolean, E, R> → Policy<E | Forbidden, R>
+Access.policy(name, allows); // allows: Effect<boolean, E, R>  →  Policy<E | Forbidden, R>
 ```
 
-`true` allows, `false` denies with `Forbidden` (a 403 in `HttpApi`), a failure of `allows` keeps its
-own error (traced as `policy.decision = error`). Whatever the effect needs (the current actor, your
-database) shows up in the policy's type. Each policy runs in a `Policy.<name>` span.
+- `true` allows, `false` denies with `Forbidden` (a 403 in `HttpApi`).
+- A failure of `allows` (the database is down) keeps its own error: it's not a denial.
+- Whatever `allows` needs (the actor, your services) shows up in the policy's type.
 
-## Recipes
+## Every kind of check
 
 ```ts
-import { Effect } from 'effect';
-import { Access } from './access.ts';
-
 export const OrderPolicy = {
-  // A field of the actor: map it.
+  // a field of the actor
   signedIn: Access.policy(
     'order:signed-in',
     Effect.map(Access.currentActor, (actor) => actor.actorType === 'user'),
   ),
 
-  // A role: hasRole is already an Effect<boolean>.
+  // a role
   read: Access.policy('order:read', Access.currentActor.hasRole('admin')),
 
-  // Data: read it in an Effect.gen, with your own services.
+  // ownership: read your data
   readOwn: (orderId: string) =>
     Access.policy(
       'order:read-own',
@@ -37,42 +36,81 @@ export const OrderPolicy = {
       }),
     ),
 
-  // Several conditions: one policy, one name, one decision.
+  // several conditions: one policy, one name, one decision
   refund: Access.policy(
     'order:refund',
     Effect.gen(function* () {
       const actor = yield* Access.currentActor;
-      if (actor.actorType !== 'user') return false; // in person, not an agent
+      if (actor.actorType !== 'user') return false; // in person, not an agent acting for one
       return yield* Access.currentActor.hasRole('admin');
     }),
   ),
 
-  // Anyone, named and traced: a job, a public read.
+  // an external service: a feature flag, a billing plan…
+  export: Access.policy(
+    'order:export',
+    Effect.gen(function* () {
+      const actor = yield* Access.currentActor;
+      return yield* Billing.use((billing) => billing.hasFeature(actor, 'exports')); // …
+    }),
+  ),
+
+  // anyone, but named and traced: public reads, system jobs
   browse: Access.policy('catalog:browse', Effect.succeed(true)),
 };
 ```
 
-## Combining
+Name policies after permissions, and keep "every" and "own" apart: `order:read` and
+`order:read-own` are two things you grant separately.
+
+## Combine them
 
 ```ts
-Access.any(OrderPolicy.read, OrderPolicy.readOwn(id)); // a Policy: the second when the first denies
-Access.not(OrderPolicy.read); // a Policy: allows what it denies
+// the first, or the second when the first denies: still a Policy
+Access.any(OrderPolicy.read, OrderPolicy.readOwn(id));
+
+// three alternatives
+Access.any(OrderPolicy.read, Access.any(OrderPolicy.readOwn(id), OrderPolicy.readShared(id)));
+
+// allows what it denies: still a Policy
+Access.not(OrderPolicy.suspended);
+
+// both: two withPolicy around the same effect
+orders
+  .find(id)
+  .pipe(Access.withPolicy(OrderPolicy.signedIn), Access.withPolicy(OrderPolicy.readOwn(id)));
 ```
 
-## Answering a denial differently: `denyAs`
+`any` stops on a real error (other than `Forbidden`): it only tries the alternative on a denial.
 
-A denial is `Forbidden`. Where a 403 would leak that a resource exists, answer it as something else,
-at the use site, where the id is known:
+## Answer a denial differently: `denyAs`
+
+A 403 on `GET /orders/42` tells the caller order 42 exists. Answer it like a missing one, at the use
+site, where the id is known:
 
 ```ts
 orders.find(id).pipe(
   Access.withPolicy(Access.any(OrderPolicy.read, OrderPolicy.readOwn(id))),
-  Access.denyAs(() => new OrderNotFound({ id })),
+  Access.denyAs(() => new OrderNotFound({ id })), // 404 instead of 403
 );
+
+// the same policy, answered as a 403 somewhere else
+exports.run(id).pipe(Access.withPolicy(OrderPolicy.readOwn(id)));
 ```
 
-Keep policies returning `true`/`false` rather than failing with their own errors: `any` tries the
-second alternative only on a denial, and the same policy may answer 404 in one use case and 403 in
-another.
+Keep policies returning `true`/`false` rather than failing with their own errors: `any` needs to
+recognize a denial, and the same policy can deserve a 404 in one place and a 403 in another.
 
-Terms: [glossary](../../packages/policy/GLOSSARY.md).
+## Run a policy on its own
+
+A policy is a plain `Effect<void, Forbidden | E, R>`: yield it, test it, or run it with `Effect.exit`.
+
+```ts
+const canRefund = OrderPolicy.refund.pipe(Effect.isSuccess); // Effect<boolean>, e.g. to show a button
+```
+
+To guard data with it, wrap the data with `withPolicy`: [Guarding your data](guarded.md).
+
+---
+
+Next: [Guarding your data](guarded.md) · See also: [Recipes](recipes.md), [Testing](testing.md), [Tracing](tracing.md)
