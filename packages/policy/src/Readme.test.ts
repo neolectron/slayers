@@ -29,15 +29,30 @@ const listRolesOf = (actor: typeof Actor.Type) =>
       actor.actorType === 'system' ? [] : (storage.roles[actor.userId] ?? []),
   );
 
-const OrderService = {
-  ownerOf: (orderId: string) =>
-    Effect.map(Storage, (storage) => storage.orders.find((o) => o.id === orderId)?.owner),
-  find: (orderId: string) =>
-    Effect.map(Storage, (storage) => storage.orders.find((o) => o.id === orderId)),
-  listAll: () => Effect.map(Storage, (storage) => storage.orders),
-  listOwn: (userId: string) =>
-    Effect.map(Storage, (storage) => storage.orders.filter((o) => o.owner === userId)),
-};
+/** Your repository. Reading orders requires a policy: `Policy.Required` in the types only. */
+class OrderRepo extends Context.Service<
+  OrderRepo,
+  {
+    readonly ownerOf: (orderId: string) => Effect.Effect<string | undefined>;
+    readonly find: (orderId: string) => Effect.Effect<Order | undefined, never, Policy.Required>;
+    readonly listAll: () => Effect.Effect<ReadonlyArray<Order>, never, Policy.Required>;
+    readonly listOwn: (
+      userId: string,
+    ) => Effect.Effect<ReadonlyArray<Order>, never, Policy.Required>;
+  }
+>()('my-app/OrderRepo') {
+  static readonly layer = Layer.effect(
+    OrderRepo,
+    Effect.map(Storage, (storage) =>
+      OrderRepo.of({
+        ownerOf: (orderId) => Effect.succeed(storage.orders.find((o) => o.id === orderId)?.owner),
+        find: (orderId) => Effect.succeed(storage.orders.find((o) => o.id === orderId)),
+        listAll: () => Effect.succeed(storage.orders),
+        listOwn: (userId) => Effect.succeed(storage.orders.filter((o) => o.owner === userId)),
+      }),
+    ),
+  );
+}
 
 // --- Actors --------------------------------------------------------------------------------------
 
@@ -68,7 +83,7 @@ const OrderPolicy = {
       Effect.gen(function* () {
         const actor = yield* Access.currentActor;
         if (actor.actorType === 'system') return false; // acts for no user
-        return (yield* OrderService.ownerOf(orderId)) === actor.userId;
+        return (yield* OrderRepo.use((orders) => orders.ownerOf(orderId))) === actor.userId;
       }),
     ),
   /** Listing every order: a role. */
@@ -92,23 +107,23 @@ const OrderPolicy = {
 class OrderNotFound extends Data.TaggedError('OrderNotFound')<{ readonly orderId: string }> {}
 
 const getOrder = Effect.fn('Orders.get')(function* (orderId: string) {
-  // Any order with `order:read`, else one's own with `order:read-own`.
-  yield* Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId)).pipe(
+  const orders = yield* OrderRepo;
+  return yield* orders.find(orderId).pipe(
+    // Any order with `order:read`, else one's own with `order:read-own`.
+    Access.withPolicy(Access.any(OrderPolicy.read, OrderPolicy.readOwn(orderId))),
     // Someone else's order answers like a missing one, so order ids don't leak.
     Access.denyAs(() => new OrderNotFound({ orderId })),
   );
-  return yield* OrderService.find(orderId);
 });
 
 const listOrders = Effect.fn('Orders.list')(function* () {
+  const orders = yield* OrderRepo;
+  const actor = yield* Access.currentActor;
   // Every order with `order:list`, else one's own with `order:list-own`, else Forbidden.
   return yield* Access.any(
-    OrderPolicy.list.pipe(Effect.andThen(OrderService.listAll())),
-    OrderPolicy.listOwn.pipe(
-      Effect.andThen(Access.currentActor),
-      Effect.andThen((actor) =>
-        actor.actorType === 'system' ? Effect.succeed([]) : OrderService.listOwn(actor.userId),
-      ),
+    orders.listAll().pipe(Access.withPolicy(OrderPolicy.list)),
+    (actor.actorType === 'system' ? Effect.succeed([]) : orders.listOwn(actor.userId)).pipe(
+      Access.withPolicy(OrderPolicy.listOwn),
     ),
   );
 });
@@ -122,6 +137,7 @@ const StorageTest = Layer.succeed(Storage)({
     { id: 'order-2', owner: 'kim' },
   ],
 });
+const AppTest = OrderRepo.layer.pipe(Layer.provideMerge(StorageTest));
 
 const admin = UserActor.make({ actorType: 'user', userId: 'ada' });
 const sam = UserActor.make({ actorType: 'user', userId: 'sam' });
@@ -153,7 +169,7 @@ describe('README policies', () => {
       if (actor.actorType === 'agent') assert.strictEqual(actor.runId, 'run-1');
       // @ts-expect-error a system actor has no `userId` field
       void ((system: typeof SystemActor.Type) => system.userId);
-    }).pipe(Effect.provide(StorageTest)),
+    }).pipe(Effect.provide(AppTest)),
   );
 
   it.effect('roles can also be read off the actor, without an effect', () =>
@@ -195,7 +211,7 @@ describe('README policies', () => {
         'not found',
         'not found',
       ]);
-    }).pipe(Effect.provide(StorageTest)),
+    }).pipe(Effect.provide(AppTest)),
   );
 
   it.effect('listOrders: every order for an admin, its own for an sdr, Forbidden otherwise', () =>
@@ -214,7 +230,7 @@ describe('README policies', () => {
         'forbidden',
         'forbidden',
       ]);
-    }).pipe(Effect.provide(StorageTest)),
+    }).pipe(Effect.provide(AppTest)),
   );
 
   it.effect('refund: an admin in person, not an agent acting for one', () =>
@@ -225,6 +241,6 @@ describe('README policies', () => {
         ),
       );
       assert.deepStrictEqual(answers, ['allow', 'forbidden']);
-    }).pipe(Effect.provide(StorageTest)),
+    }).pipe(Effect.provide(AppTest)),
   );
 });

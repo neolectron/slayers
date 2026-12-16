@@ -7,18 +7,23 @@
       {
         "name": "@effect/language-service",
         "allowedUnstableApis": [
+          "@effect/vitest#it",
           "effect/http-api/HttpApi#HttpApi",
           "effect/http-api/HttpApi#make",
           "effect/http-api/HttpApi#reflect",
           "effect/http-api/HttpApiBuilder#group",
           "effect/http-api/HttpApiBuilder#layer",
+          "effect/http-api/HttpApiEndpoint#annotate",
           "effect/http-api/HttpApiEndpoint#get",
           "effect/http-api/HttpApiGroup#Constraint",
+          "effect/http-api/HttpApiGroup#annotateEndpoints",
           "effect/http-api/HttpApiGroup#make",
           "effect/http-api/HttpApiMiddleware#Service",
+          "effect/http-api/HttpApiMiddleware#ServiceClass",
+          "effect/http/HttpRouter#Provided",
           "effect/http/HttpRouter#toWebHandler",
           "effect/http/HttpServer#layerServices",
-          "@effect/vitest#it"
+          "effect/http/HttpServerRequest#HttpServerRequest"
         ]
       }
     ]
